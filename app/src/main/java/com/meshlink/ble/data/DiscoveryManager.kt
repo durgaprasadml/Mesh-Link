@@ -28,6 +28,7 @@ class DiscoveryManager @Inject constructor(
 
     fun startScanning() {
         bleDataSource.startScanning()
+        discoveryEngine.requestImmediateScan()
     }
 
     fun stopScanning() {

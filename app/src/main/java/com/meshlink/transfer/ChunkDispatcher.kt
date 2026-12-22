@@ -91,8 +91,8 @@ class ChunkDispatcher @Inject constructor(
             // correctly orders audio (HIGH) ahead of images (MEDIUM/NORMAL) and behind SOS (CRITICAL).
             val packetPriority = when (session.priority) {
                 TransferPriority.CRITICAL -> com.meshlink.domain.model.PacketPriority.CRITICAL
-                TransferPriority.HIGH     -> com.meshlink.domain.model.PacketPriority.HIGH
-                else                      -> com.meshlink.domain.model.PacketPriority.NORMAL
+                TransferPriority.HIGH     -> com.meshlink.domain.model.PacketPriority.NORMAL
+                else                      -> com.meshlink.domain.model.PacketPriority.LOW
             }
             val packet = MeshPacket(
                 senderId = session.senderId,

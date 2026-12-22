@@ -37,10 +37,16 @@ class MessagingRepositoryImpl @Inject constructor(
         return chatLocalDataSource.getAllChats().map { list ->
             list.map { entity ->
                 val user = userDao.getUser(entity.id)
+                val resolvedName = if (user != null && !user.name.isNullOrBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(user.name, entity.id)) {
+                    user.name
+                } else {
+                    entity.name
+                }
                 val unreadMessageCount = runCatching {
                     chatLocalDataSource.getUnreadIncomingMessages(entity.id).size
                 }.getOrDefault(0)
                 entity.toDomain().copy(
+                    name = resolvedName,
                     unreadCount = maxOf(entity.unreadCount, unreadMessageCount),
                     profilePhotoPath = user?.profilePhotoPath
                 )

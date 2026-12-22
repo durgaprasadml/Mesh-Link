@@ -71,6 +71,7 @@ fun SosScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 viewModel.checkReadiness()
+                viewModel.startNearbyDiscovery()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -780,17 +781,49 @@ fun InfoItem(
 @Composable
 fun NearbyResponders(state: SosUiState) {
     Column {
-        Text(
-            "NEARBY RESPONDERS (${state.nearbyResponders.size})",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(horizontal = MeshTheme.spacing.large)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = MeshTheme.spacing.large),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "NEARBY RESPONDERS (${state.nearbyResponders.size})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (state.isBleReady && state.isDiscovering) {
+                Spacer(modifier = Modifier.width(MeshTheme.spacing.small))
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.5.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(MeshTheme.spacing.small))
         
-        if (state.nearbyResponders.isEmpty()) {
+        if (!state.isBleReady || !state.isBleEnabled) {
+            Row(
+                modifier = Modifier.padding(horizontal = MeshTheme.spacing.large),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Outlined.Info,
+                    contentDescription = "Bluetooth unavailable",
+                    tint = MeshTheme.colors.warning,
+                    modifier = Modifier.size(MeshTheme.spacing.mediumLarge)
+                )
+                Spacer(modifier = Modifier.width(MeshTheme.spacing.small))
+                Text(
+                    "Bluetooth is disabled or permission denied. Enable Bluetooth to detect nearby responders.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else if (state.nearbyResponders.isEmpty()) {
             Text(
-                "No responders nearby",
+                if (state.isDiscovering) "Scanning for nearby mesh devices..." else "No responders nearby",
                 modifier = Modifier.padding(horizontal = MeshTheme.spacing.large),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -802,7 +835,7 @@ fun NearbyResponders(state: SosUiState) {
             ) {
                 items(
                     items = state.nearbyResponders,
-                    key = { it.address },
+                    key = { it.meshId.ifBlank { it.address } },
                     contentType = { "responder_card" }
                 ) { device ->
                     ResponderCard(device = device)
@@ -817,7 +850,7 @@ fun ResponderCard(device: BleDevice) {
     val displayName = remember(device.displayName, device.name, device.meshId) {
         val profName = device.displayName?.trim()?.takeIf { it.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, device.meshId) }
         val fallbackName = device.name.trim().takeIf { it.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, device.meshId) }
-        profName ?: fallbackName ?: "Mesh Peer"
+        profName ?: fallbackName ?: "Nearby Mesh Device"
     }
 
     Card(

@@ -12,7 +12,9 @@ import kotlinx.coroutines.flow.map
 class UserRepositoryImpl @Inject constructor(
     private val localDataSource: UserLocalDataSource,
     private val identityManager: MeshIdentityManager,
-    private val discoveryEngineProvider: javax.inject.Provider<com.meshlink.ble.discovery.DiscoveryEngine>? = null
+    private val discoveryEngineProvider: javax.inject.Provider<com.meshlink.ble.discovery.DiscoveryEngine>? = null,
+    private val cryptoManagerProvider: javax.inject.Provider<com.meshlink.security.data.MeshCryptoManager>? = null,
+    private val trustManagerProvider: javax.inject.Provider<com.meshlink.security.data.TrustManager>? = null
 ) : UserRepository {
 
     companion object {
@@ -187,6 +189,16 @@ class UserRepositoryImpl @Inject constructor(
             localDataSource.insertUser(userEntity.copy(name = name, aboutMe = aboutMe, avatarUri = avatarUri))
             identityManager.updateDisplayName(name)
         }
+    }
+
+    override fun getCachedDisplayName(meshId: String): String? {
+        if (meshId.isBlank()) return null
+        displayNameCache[meshId]?.let { return it }
+        val canonicalTargetId = com.meshlink.util.MeshIdNormalizer.canonicalize(meshId)
+        if (canonicalTargetId != meshId) {
+            displayNameCache[canonicalTargetId]?.let { return it }
+        }
+        return null
     }
 
     override suspend fun getUserDisplayName(meshId: String): String {
@@ -372,6 +384,55 @@ class UserRepositoryImpl @Inject constructor(
                 profileLastUpdated = lastUpdated
             )
             localDataSource.insertUser(newUser)
+        }
+    }
+
+    override suspend fun isPeerCryptographicallyVerified(meshId: String): Boolean {
+        if (meshId.isBlank()) return false
+        val canonicalId = com.meshlink.util.MeshIdNormalizer.canonicalize(meshId)
+        
+        // 1. Authoritative check in local user DB
+        val user = localDataSource.getUser(canonicalId)
+            ?: localDataSource.getUser(meshId)
+            ?: findMatchingUserEntity(localDataSource.getAllUsers(), meshId)
+        if (!user?.publicKey.isNullOrBlank()) {
+            return true
+        }
+
+        // 2. Authoritative check in crypto manager key store
+        try {
+            val crypto = cryptoManagerProvider?.get()
+            if (crypto != null) {
+                if (crypto.hasPeerKey(canonicalId) || crypto.hasPeerKey(meshId)) return true
+                if (!crypto.getPeerSigningKey(canonicalId).isNullOrBlank()) return true
+                if (!crypto.getPeerSigningKey(meshId).isNullOrBlank()) return true
+            }
+        } catch (_: Exception) {}
+
+        // 3. Authoritative check in TrustManager
+        try {
+            val tm = trustManagerProvider?.get()
+            if (tm != null) {
+                if (tm.isPeerVerified(canonicalId) || tm.isPeerVerified(meshId)) return true
+            }
+        } catch (_: Exception) {}
+
+        return false
+    }
+
+    override fun observePeerVerification(meshId: String): Flow<Boolean> {
+        val canonicalId = com.meshlink.util.MeshIdNormalizer.canonicalize(meshId)
+        return localDataSource.observeUser(canonicalId).map { entity ->
+            val hasDbKey = !entity?.publicKey.isNullOrBlank()
+            val cryptoHasKey = try {
+                val crypto = cryptoManagerProvider?.get()
+                crypto != null && (crypto.hasPeerKey(canonicalId) || crypto.hasPeerKey(meshId) || !crypto.getPeerSigningKey(canonicalId).isNullOrBlank())
+            } catch (_: Exception) { false }
+            val trustVerified = try {
+                trustManagerProvider?.get()?.isPeerVerified(canonicalId) == true
+            } catch (_: Exception) { false }
+
+            hasDbKey || cryptoHasKey || trustVerified
         }
     }
 }

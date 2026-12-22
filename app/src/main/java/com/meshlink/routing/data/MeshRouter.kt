@@ -277,8 +277,9 @@ internal class MeshRouter @Inject constructor(
             val lastRelayTime = lastRelayedUnicastTimeMap[packet.packetId] ?: 0L
             val isRelayRetry = !isBroadcast && !isDirectForMe && (now - lastRelayTime >= 1000L)
 
-            if (isDirectForMe && packet.type != PacketType.DELIVERY_ACK) {
-                MeshLogger.d(TAG) { "Dedup: re-processing duplicate direct packet ${com.meshlink.util.MeshIdNormalizer.canonicalize(packet.packetId)} for local delivery/ACK" }
+            val isTargetedAtMe = isDirectForMe || (!isBroadcast && isForMe)
+            if (isTargetedAtMe) {
+                MeshLogger.d(TAG) { "Dedup: re-processing duplicate packet ${com.meshlink.util.MeshIdNormalizer.canonicalize(packet.packetId)} for local delivery/ACK" }
             } else if (isRelayRetry) {
                 lastRelayedUnicastTimeMap[packet.packetId] = now
                 MeshLogger.d(TAG) { "Dedup: re-relaying retried unicast packet ${com.meshlink.util.MeshIdNormalizer.canonicalize(packet.packetId)} (elapsed: ${now - lastRelayTime}ms)" }

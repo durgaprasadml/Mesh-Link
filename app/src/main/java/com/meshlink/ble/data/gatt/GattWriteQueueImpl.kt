@@ -36,15 +36,20 @@ class GattWriteQueueImpl @Inject constructor() : GattWriteQueue {
 
     override fun dequeueReady(now: Long, isDeviceReady: (String) -> Boolean): PendingClientWrite? {
         pruneExpiredActiveWrites(now)
-        val iterator = pendingWrites.iterator()
-        while (iterator.hasNext()) {
-            val pending = iterator.next()
+        var bestIndex = -1
+        var highestPriority = Int.MIN_VALUE
+        for (i in pendingWrites.indices) {
+            val pending = pendingWrites[i]
             if (now >= pending.nextAttemptTime && isDeviceReady(pending.address) && !activeWrites.containsKey(pending.address)) {
-                iterator.remove()
-                return pending
+                if (pending.priority > highestPriority) {
+                    highestPriority = pending.priority
+                    bestIndex = i
+                }
             }
         }
-        return null
+        return if (bestIndex != -1) {
+            pendingWrites.removeAt(bestIndex)
+        } else null
     }
 
     override fun removeActive(address: String): PendingClientWrite? {

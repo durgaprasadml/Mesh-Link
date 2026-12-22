@@ -216,7 +216,12 @@ class BleScannerManager @Inject constructor(
             }
         } else if (hasMeshServiceUuid) {
             // Identified via Mesh Service UUID (e.g., Scan Response packet)
-            com.meshlink.util.MeshIdNormalizer.canonicalize(deviceAddress)
+            val existing = discoveryEngine.cache.get(deviceAddress)
+            if (existing != null && existing.meshId.isNotBlank() && !existing.meshId.equals(deviceAddress, ignoreCase = true)) {
+                existing.meshId
+            } else {
+                com.meshlink.util.MeshIdNormalizer.canonicalize(deviceAddress)
+            }
         } else {
             MeshLogger.d(TAG, "[NearbyDiscovery] Mesh peer rejected: missing manufacturer payload & Mesh Service UUID (device=$deviceAddress, mfgDataLength=$mfgDataLength, hasServiceUuid=$hasMeshServiceUuid)")
             return

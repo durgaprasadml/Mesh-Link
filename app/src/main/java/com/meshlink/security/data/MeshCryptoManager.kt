@@ -321,26 +321,56 @@ class MeshCryptoManager @Inject constructor(
     }
 
     fun storePeerSigningKey(peerId: String, publicKeyBase64: String) {
-        peerSigningKeyStore.edit().putString(peerId, publicKeyBase64).apply()
+        val editor = peerSigningKeyStore.edit().putString(peerId, publicKeyBase64)
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        if (canonical.isNotBlank() && canonical != peerId) {
+            editor.putString(canonical, publicKeyBase64)
+        }
+        editor.apply()
     }
 
     fun getPeerSigningKey(peerId: String): String? {
-        return peerSigningKeyStore.getString(peerId, null)
+        val direct = peerSigningKeyStore.getString(peerId, null)
+        if (direct != null) return direct
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        if (canonical.isNotBlank() && canonical != peerId) {
+            val fromCanonical = peerSigningKeyStore.getString(canonical, null)
+            if (fromCanonical != null) return fromCanonical
+        }
+        return peerSigningKeyStore.getString(peerId.uppercase(), null)
+            ?: peerSigningKeyStore.getString(peerId.lowercase(), null)
     }
 
     // ────────── Peer Key Management ──────────
 
     fun storePeerPublicKey(peerId: String, publicKeyBase64: String) {
-        peerKeyStore.edit().putString(peerId, publicKeyBase64).apply()
+        val editor = peerKeyStore.edit().putString(peerId, publicKeyBase64)
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        if (canonical.isNotBlank() && canonical != peerId) {
+            editor.putString(canonical, publicKeyBase64)
+        }
+        editor.apply()
         derivedKeys.remove(peerId)
+        if (canonical.isNotBlank()) derivedKeys.remove(canonical)
     }
 
     fun getPeerPublicKey(peerId: String): String? {
-        return peerKeyStore.getString(peerId, null)
+        val direct = peerKeyStore.getString(peerId, null)
+        if (direct != null) return direct
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        if (canonical.isNotBlank() && canonical != peerId) {
+            val fromCanonical = peerKeyStore.getString(canonical, null)
+            if (fromCanonical != null) return fromCanonical
+        }
+        return peerKeyStore.getString(peerId.uppercase(), null)
+            ?: peerKeyStore.getString(peerId.lowercase(), null)
     }
 
     fun hasPeerKey(peerId: String): Boolean {
-        return peerKeyStore.contains(peerId)
+        if (peerKeyStore.contains(peerId)) return true
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        if (canonical.isNotBlank() && peerKeyStore.contains(canonical)) return true
+        return peerKeyStore.contains(peerId.uppercase()) || peerKeyStore.contains(peerId.lowercase())
     }
 
     // ────────── ECDH Key Agreement ──────────

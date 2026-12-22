@@ -5,7 +5,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 enum class QoSPriority(val value: Int) {
-    CRITICAL(4),
+    CRITICAL(5),
+    VERY_HIGH(4),
     HIGH(3),
     MEDIUM(2),
     LOW(1)
@@ -17,9 +18,12 @@ class QoSManager @Inject constructor() {
     fun getPriority(packetType: PacketType): QoSPriority {
         return when (packetType) {
             PacketType.SOS -> QoSPriority.CRITICAL
-            PacketType.KEY_EXCHANGE, PacketType.SESSION_REKEY -> QoSPriority.HIGH
-            PacketType.TEXT, PacketType.DELIVERY_ACK, PacketType.READ_RECEIPT, PacketType.MEDIA_ACK, PacketType.MEDIA_NACK -> QoSPriority.MEDIUM
-            PacketType.MEDIA_META, PacketType.MEDIA_CHUNK, PacketType.LOCATION -> QoSPriority.LOW
+            PacketType.DELIVERY_ACK, PacketType.READ_RECEIPT, PacketType.MEDIA_ACK, PacketType.MEDIA_NACK -> QoSPriority.VERY_HIGH
+            PacketType.KEY_EXCHANGE, PacketType.SESSION_REKEY -> QoSPriority.VERY_HIGH
+            PacketType.TEXT, PacketType.LOCATION -> QoSPriority.HIGH
+            PacketType.VOICE_SIGNAL, PacketType.VIDEO_SIGNAL, PacketType.INCIDENT_REPORT, PacketType.CHECK_IN -> QoSPriority.HIGH
+            PacketType.MEDIA_META -> QoSPriority.MEDIUM
+            PacketType.MEDIA_CHUNK, PacketType.RESOURCE_SYNC, PacketType.FORM_SYNC, PacketType.MAP_SYNC -> QoSPriority.LOW
             else -> QoSPriority.MEDIUM
         }
     }

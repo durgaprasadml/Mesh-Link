@@ -98,7 +98,15 @@ class BleRepositoryImpl @Inject constructor(
     override val incomingMeshPayloads: SharedFlow<Pair<String, MeshPacket>> = meshRouter.incomingPayloads
     override val transferProgress = transferManager.transferProgress
 
-    override fun resolveChatId(peerIdOrAddress: String): String = com.meshlink.util.MeshIdNormalizer.canonicalize(peerIdOrAddress)
+    override fun resolveChatId(peerIdOrAddress: String): String {
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerIdOrAddress)
+        val resolved = routingCoordinator.resolveMeshId(peerIdOrAddress)
+            ?: routingCoordinator.resolveMeshId(canonical)
+        if (!resolved.isNullOrBlank() && !com.meshlink.ble.data.BleConstants.isBluetoothAddress(resolved)) {
+            return com.meshlink.util.MeshIdNormalizer.canonicalize(resolved)
+        }
+        return canonical
+    }
     private fun resolvePeerAddress(peerIdOrAddress: String): String? = routingCoordinator.resolvePeerAddress(peerIdOrAddress)
 
     override suspend fun setLocalMeshId(meshId: String) {
@@ -137,9 +145,6 @@ class BleRepositoryImpl @Inject constructor(
         transferManager.onOutgoingTransferCompleted = { session ->
             applicationScope.launch {
                 stateMachine.transitionToSent(session.transferId)
-                if (session.mimeType.startsWith("audio/")) {
-                    stateMachine.transitionToDelivered(session.transferId)
-                }
             }
         }
 
@@ -227,13 +232,42 @@ class BleRepositoryImpl @Inject constructor(
         }
         
 
-        // Phase E2: Observe DiscoveryEngine events for Smart Connect
+        // Phase E2: Observe DiscoveryEngine events for Identity & Smart Connect
         applicationScope.launch {
             discoveryEngine.engineEvents.collect { record ->
+                val canonicalId = com.meshlink.util.MeshIdNormalizer.canonicalize(record.meshId.ifBlank { record.macAddress })
+                if (canonicalId.isNotBlank() && (record.displayName.isNullOrBlank() || com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(record.displayName, canonicalId))) {
+                    val cachedName = userRepository.getCachedDisplayName(canonicalId)
+                        ?: userRepository.getCachedDisplayName(record.meshId)
+                        ?: userRepository.getCachedDisplayName(record.macAddress)
+
+                    if (!cachedName.isNullOrBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(cachedName, canonicalId)) {
+                        discoveryEngine.updatePeerIdentity(canonicalId, cachedName, canonicalId)
+                    } else {
+                        launch(Dispatchers.IO) {
+                            try {
+                                val resolvedName = userRepository.getUserDisplayName(canonicalId).takeIf { 
+                                    !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) 
+                                } ?: userRepository.getUserDisplayName(record.meshId).takeIf { 
+                                    !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) 
+                                }
+                                if (!resolvedName.isNullOrBlank()) {
+                                    discoveryEngine.updatePeerIdentity(canonicalId, resolvedName, canonicalId)
+                                }
+                            } catch (e: Exception) {
+                                MeshLogger.d(TAG, "Asynchronous peer name resolution failed for $canonicalId: ${e.message}")
+                            }
+                        }
+                    }
+                }
+
                 val state = connectionManager.peerStates[record.macAddress] ?: PeerConnectionState.DISCONNECTED
                 val isConnected = state == PeerConnectionState.CONNECTED || 
+                                  state == PeerConnectionState.READY ||
                                   state == PeerConnectionState.SESSION_READY || 
-                                  state == PeerConnectionState.SESSION_ESTABLISHED
+                                  state == PeerConnectionState.SESSION_ESTABLISHED ||
+                                  connectionManager.activeClients.contains(record.macAddress) ||
+                                  connectionManager.connectedServers.contains(record.macAddress)
                 
                 if (discoveryEngine.connectionPolicy.canConnect(record, isConnected)) {
                     if (state == PeerConnectionState.DISCONNECTED || state == PeerConnectionState.DISCOVERED) {
@@ -470,15 +504,29 @@ class BleRepositoryImpl @Inject constructor(
         }
     }
 
-    @Deprecated("Use dispatchLocation instead", ReplaceWith("dispatchLocation(targetMeshId, chatName)"))
-    override suspend fun sendLocation(targetMeshId: String, chatName: String) {
-        meshMessagingManager.sendLocation(targetMeshId, chatName)
+    @Deprecated("Use dispatchLocation instead", ReplaceWith("dispatchLocation(targetMeshId, chatName, location, messageId)"))
+    override suspend fun sendLocation(
+        targetMeshId: String,
+        chatName: String,
+        location: com.meshlink.data.location.LocationProvider.DeviceLocation?,
+        messageId: String?
+    ) {
+        meshMessagingManager.sendLocation(targetMeshId, chatName, location, messageId)
     }
 
-    override suspend fun dispatchLocation(targetMeshId: String, chatName: String): com.meshlink.domain.model.MeshResult<Unit> {
+    override suspend fun dispatchLocation(
+        targetMeshId: String,
+        chatName: String,
+        location: com.meshlink.data.location.LocationProvider.DeviceLocation?,
+        messageId: String?
+    ): com.meshlink.domain.model.MeshResult<Unit> {
         return try {
-            meshMessagingManager.sendLocation(targetMeshId, chatName)
-            com.meshlink.domain.model.MeshResult.Success(Unit)
+            val success = meshMessagingManager.sendLocation(targetMeshId, chatName, location, messageId)
+            if (success) {
+                com.meshlink.domain.model.MeshResult.Success(Unit)
+            } else {
+                com.meshlink.domain.model.MeshResult.Error(com.meshlink.domain.model.MeshError.RoutingError("Failed to acquire valid location or dispatch", targetMeshId))
+            }
         } catch (e: Exception) {
             com.meshlink.domain.model.MeshResult.Error(com.meshlink.domain.model.MeshError.RoutingError("Failed to send location", targetMeshId, e))
         }
@@ -520,6 +568,24 @@ class BleRepositoryImpl @Inject constructor(
                 }
             }
             meshMessagingManager.sendSos(sosEventId)
+
+            val localPeerId = user?.let { com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) }.orEmpty()
+            val scannedPeers = discoveryManager.scannedDevices.value.values
+                .map { com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) }
+            val connectedBlePeers = (connectionManager.activeClients + connectionManager.connectedServers)
+                .mapNotNull { routingCoordinator.resolveMeshId(it) }
+            val eligiblePeers = (scannedPeers + connectedBlePeers)
+                .distinct()
+                .filter { it.isNotBlank() && it != localPeerId && it != "BROADCAST" }
+
+            eligiblePeers.forEach { peerId ->
+                applicationScope.launch(Dispatchers.IO) {
+                    try {
+                        transferManager.wifiDirectManager?.ensureConnected(peerId, timeoutMs = 45_000L, isInitiator = true)
+                    } catch (_: Exception) {}
+                }
+            }
+
             com.meshlink.domain.model.MeshResult.Success(Unit)
         } catch (e: Exception) {
             com.meshlink.domain.model.MeshResult.Error(com.meshlink.domain.model.MeshError.RoutingError("Failed to send SOS", null, e))
@@ -638,9 +704,35 @@ class BleRepositoryImpl @Inject constructor(
                 return@withContext com.meshlink.domain.model.MeshResult.Success(Unit)
             }
 
-            // 4. Send images via TransferManager to every eligible nearby peer
+            val sosPacket = meshMessagingManager.buildSosPacket(
+                sosEventId = sosEventId,
+                lat = lat,
+                lng = lng,
+                battery = battery,
+                timestamp = sosTimestamp
+            )
+
+            // 4. Send full SOS metadata packet & image attachments via TransferManager/Wi-Fi Direct to every eligible nearby peer
             eligiblePeers.forEach { peerId ->
                 try {
+                    applicationScope.launch(Dispatchers.IO) {
+                        try {
+                            transferManager.wifiDirectManager?.ensureConnected(peerId, timeoutMs = 45_000L, isInitiator = true)
+                        } catch (_: Exception) {}
+
+                        val waitStart = System.currentTimeMillis()
+                        while (System.currentTimeMillis() - waitStart < 40_000L) {
+                            if (transferManager.wifiSocketTransport.isConnected()) {
+                                if (sosPacket != null) {
+                                    transferManager.wifiSocketTransport.sendPacket(sosPacket.copy(targetId = peerId))
+                                    com.meshlink.common.logger.MeshLogger.i(TAG, "Sent full SOS metadata packet to $peerId over Wi-Fi Direct socket")
+                                }
+                                break
+                            }
+                            kotlinx.coroutines.delay(200L)
+                        }
+                    }
+
                     if (frontImage != null && frontImage.exists()) {
                         val frontThumb = ImageCompressor.generateThumbnailBase64(context, android.net.Uri.fromFile(frontImage))
                         transferManager.sendFile(

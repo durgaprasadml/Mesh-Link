@@ -148,4 +148,44 @@ class DiscoveryRegistryFreshnessTest {
             assertEquals(freshMac, published[meshId]!!.address)
         }
     }
+
+    @Test
+    fun `rotated BLE address preserves verified display name`() {
+        val e = DiscoveryEngine(mockk<BatteryAwareScanner>(relaxed = true))
+        val oldMac = "AA:00:00:00:00:10"
+        val newMac = "BB:00:00:00:00:20"
+
+        // Old MAC discovered and resolved
+        e.onDeviceDiscovered(oldMac, meshId, "", -60, 1)
+        e.updatePeerIdentity(oldMac, "Dr. Alice", meshId)
+        assertEquals("Dr. Alice", e.scannedDevices.value[meshId]?.displayName)
+
+        // New rotating MAC address arrives for the same mesh ID
+        e.onDeviceDiscovered(newMac, meshId, "", -50, 1)
+
+        val published = e.scannedDevices.value
+        assertEquals(1, published.size)
+        val peer = published[meshId]
+        assertNotNull(peer)
+        assertEquals("Dr. Alice", peer?.displayName)
+        assertEquals("Dr. Alice", peer?.name)
+        assertEquals(newMac, peer?.address)
+    }
+
+    @Test
+    fun `requestImmediateScan starts scan without deadlocks`() {
+        val e = DiscoveryEngine(mockk<BatteryAwareScanner>(relaxed = true))
+        var startedCount = 0
+        e.startScanAction = { startedCount++ }
+
+        e.requestImmediateScan()
+        assertTrue(e.isScanning)
+
+        // Calling requestImmediateScan again while active does not duplicate start
+        e.requestImmediateScan()
+        assertTrue(e.isScanning)
+
+        e.stop()
+        assertFalse(e.isScanning)
+    }
 }

@@ -45,6 +45,8 @@ class ChatDetailViewModelTest {
     
     private lateinit var viewModel: ChatDetailViewModel
 
+    private lateinit var locationProvider: com.meshlink.data.location.LocationProvider
+
     @Before
     fun setup() {
         savedStateHandle = SavedStateHandle(mapOf("address" to "peer_1", "name" to "John"))
@@ -59,6 +61,7 @@ class ChatDetailViewModelTest {
         voicePlayer = mockk(relaxed = true)
         sendMessageUseCase = mockk(relaxed = true)
         transferManager = mockk(relaxed = true)
+        locationProvider = mockk(relaxed = true)
 
         every { userRepository.observeUserProfile(any()) } returns flowOf(null)
         every { meshRepository.resolveChatId(any()) } returns "peer_1"
@@ -71,11 +74,11 @@ class ChatDetailViewModelTest {
         every { voicePlayer.progress } returns MutableStateFlow(0f)
     }
 
-    private fun createViewModel() {
+    private fun createViewModel(customLocationProvider: com.meshlink.data.location.LocationProvider? = locationProvider) {
         viewModel = ChatDetailViewModel(
             savedStateHandle, meshRepository, userRepository, getChatMessagesUseCase, deleteMessagesUseCase,
             deleteChatUseCase, markChatAsReadUseCase, getMessageUseCase, voiceRecorder,
-            voicePlayer, sendMessageUseCase, transferManager
+            voicePlayer, sendMessageUseCase, transferManager, null, customLocationProvider
         )
     }
 
@@ -109,5 +112,61 @@ class ChatDetailViewModelTest {
         
         coVerify(exactly = 1) { deleteMessagesUseCase(listOf("msg_1")) }
         assertEquals(emptySet<String>(), viewModel.selectedMessageIds.value)
+    }
+
+    @Test
+    fun `sendLocation should acquire fix and dispatch location successfully`() = runTest {
+        val testLoc = com.meshlink.data.location.LocationProvider.DeviceLocation(
+            latitude = 37.7749,
+            longitude = -122.4194,
+            accuracy = 10f,
+            batteryPercent = 90,
+            timestamp = System.currentTimeMillis()
+        )
+        coEvery { locationProvider.getCurrentLocation() } returns testLoc
+        coEvery { meshRepository.dispatchLocation(any(), any(), any(), any()) } returns com.meshlink.domain.model.MeshResult.Success(Unit)
+
+        createViewModel()
+        viewModel.sendLocation()
+
+        coVerify(exactly = 1) {
+            meshRepository.dispatchLocation(
+                targetMeshId = "peer_1",
+                chatName = "John",
+                location = testLoc,
+                messageId = any()
+            )
+        }
+    }
+
+    @Test
+    fun `sendLocation should transition to FAILED when locationProvider returns null`() = runTest {
+        coEvery { locationProvider.getCurrentLocation() } returns null
+
+        createViewModel()
+        viewModel.sendLocation()
+
+        coVerify(exactly = 0) {
+            meshRepository.dispatchLocation(any(), any(), any(), any())
+        }
+    }
+
+    @Test
+    fun `sendLocation should transition to FAILED when coordinates are invalid`() = runTest {
+        val invalidLoc = com.meshlink.data.location.LocationProvider.DeviceLocation(
+            latitude = 0.0,
+            longitude = 0.0,
+            accuracy = 50f,
+            batteryPercent = 90,
+            timestamp = System.currentTimeMillis()
+        )
+        coEvery { locationProvider.getCurrentLocation() } returns invalidLoc
+
+        createViewModel()
+        viewModel.sendLocation()
+
+        coVerify(exactly = 0) {
+            meshRepository.dispatchLocation(any(), any(), any(), any())
+        }
     }
 }

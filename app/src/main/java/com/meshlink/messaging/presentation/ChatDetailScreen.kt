@@ -6,6 +6,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -15,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -47,6 +53,7 @@ fun ChatDetailScreen(
     viewModel: ChatDetailViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val peerName by viewModel.peerDisplayName.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -222,6 +229,7 @@ fun ChatDetailScreen(
             dragHandle = { BottomSheetDefaults.DragHandle() }
         ) {
             AttachmentMenu(
+                locationState = uiState.locationActionState,
                 onGalleryClick = {
                     showAttachmentSheet = false
                     imagePickerLauncher.launch("image/*")
@@ -248,14 +256,14 @@ fun ChatDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             com.meshlink.ui.components.UserAvatarImage(
                                 meshId = viewModel.address,
-                                displayName = viewModel.name,
+                                displayName = peerName,
                                 profilePhotoPath = uiState.peerProfilePhotoPath,
                                 size = 36.dp
                             )
                             Spacer(modifier = Modifier.width(MeshTheme.spacing.medium))
                             Column {
                                 Text(
-                                    text = viewModel.name,
+                                    text = peerName,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -320,20 +328,115 @@ fun ChatDetailScreen(
         },
         bottomBar = {
             if (!uiState.isSelectionMode) {
-                MessageComposer(
-                    inputText = inputText,
-                    onInputTextChanged = { inputText = it },
-                    isRecording = uiState.isRecording,
-                    recordingElapsedMs = uiState.recordingElapsedMs,
-                    onStartRecording = { viewModel.startRecording() },
-                    onStopRecordingAndSend = { viewModel.stopRecordingAndSend() },
-                    onCancelRecording = { viewModel.cancelRecording() },
-                    onSendText = {
-                        viewModel.sendMessage(it)
-                        inputText = ""
-                    },
-                    onAttachClick = { showAttachmentSheet = true }
-                )
+                Column {
+                    AnimatedVisibility(
+                        visible = uiState.locationActionState != LocationActionState.IDLE,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        Surface(
+                            color = when (uiState.locationActionState) {
+                                LocationActionState.FAILED -> MaterialTheme.colorScheme.errorContainer
+                                LocationActionState.SENT -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                when (uiState.locationActionState) {
+                                    LocationActionState.FETCHING_LOCATION -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Getting location fix…",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    LocationActionState.VALIDATING_LOCATION -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Validating coordinates…",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    LocationActionState.SENDING_LOCATION -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Sending location…",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    LocationActionState.SENT -> {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "Location Sent",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Location shared",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    LocationActionState.FAILED -> {
+                                        Icon(
+                                            imageVector = Icons.Default.ErrorOutline,
+                                            contentDescription = "Location Failed",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = uiState.locationErrorMessage ?: "Location sharing failed",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                    LocationActionState.IDLE -> {}
+                                }
+                            }
+                        }
+                    }
+                    MessageComposer(
+                        inputText = inputText,
+                        onInputTextChanged = { inputText = it },
+                        isRecording = uiState.isRecording,
+                        recordingElapsedMs = uiState.recordingElapsedMs,
+                        onStartRecording = { viewModel.startRecording() },
+                        onStopRecordingAndSend = { viewModel.stopRecordingAndSend() },
+                        onCancelRecording = { viewModel.cancelRecording() },
+                        onSendText = {
+                            viewModel.sendMessage(it)
+                            inputText = ""
+                        },
+                        onAttachClick = { showAttachmentSheet = true }
+                    )
+                }
             }
         }
     ) { paddingValues ->
@@ -371,7 +474,8 @@ fun ChatDetailScreen(
                         currentlyPreparing = uiState.currentlyPreparing,
                         playbackProgress = uiState.playbackProgress,
                         transferProgress = msgTransferProgress,
-                        senderDisplayName = if (msg.isFromMe) "You" else viewModel.name,
+                        senderDisplayName = if (msg.isFromMe) "You" else peerName,
+                        isSenderVerified = if (msg.isFromMe) true else uiState.isPeerVerified,
                         onToggleSelection = { viewModel.toggleMessageSelection(msg.messageId) },
                         onPlayVoice = { viewModel.playVoice(it) },
                         onStopPlayback = { viewModel.stopPlayback() },
@@ -383,8 +487,20 @@ fun ChatDetailScreen(
                                     val mapIntent = Intent(Intent.ACTION_VIEW, geoUri)
                                     if (mapIntent.resolveActivity(context.packageManager) != null) {
                                         context.startActivity(mapIntent)
+                                    } else {
+                                        val webUri = Uri.parse("https://maps.google.com/?q=$lat,$lng")
+                                        val webIntent = Intent(Intent.ACTION_VIEW, webUri)
+                                        context.startActivity(webIntent)
                                     }
-                                } catch (_: Exception) { /* No map app installed */ }
+                                } catch (e: Exception) {
+                                    try {
+                                        val webUri = Uri.parse("https://maps.google.com/?q=$lat,$lng")
+                                        val webIntent = Intent(Intent.ACTION_VIEW, webUri)
+                                        context.startActivity(webIntent)
+                                    } catch (_: Exception) {
+                                        android.widget.Toast.makeText(context, "No app available to open location", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             }
                         },
                         onRetryMedia = { viewModel.retryTransfer(it) }
@@ -399,10 +515,24 @@ fun ChatDetailScreen(
 
 @Composable
 fun AttachmentMenu(
+    locationState: LocationActionState = LocationActionState.IDLE,
     onGalleryClick: () -> Unit,
     onCameraClick: () -> Unit,
     onLocationClick: () -> Unit
 ) {
+    val isLocationBusy = locationState == LocationActionState.FETCHING_LOCATION ||
+            locationState == LocationActionState.VALIDATING_LOCATION ||
+            locationState == LocationActionState.SENDING_LOCATION
+
+    val (locationIcon, locationLabel, locationColor) = when (locationState) {
+        LocationActionState.FETCHING_LOCATION -> Triple(Icons.Default.LocationSearching, "Locating…", MaterialTheme.colorScheme.primary)
+        LocationActionState.VALIDATING_LOCATION -> Triple(Icons.Default.HourglassTop, "Checking…", MaterialTheme.colorScheme.primary)
+        LocationActionState.SENDING_LOCATION -> Triple(Icons.AutoMirrored.Filled.Send, "Sending…", MaterialTheme.colorScheme.primary)
+        LocationActionState.SENT -> Triple(Icons.Default.CheckCircle, "Sent", MaterialTheme.colorScheme.primary)
+        LocationActionState.FAILED -> Triple(Icons.Default.ErrorOutline, "Failed", MaterialTheme.colorScheme.error)
+        LocationActionState.IDLE -> Triple(Icons.Default.LocationOn, "Location", MaterialTheme.colorScheme.primary)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -426,9 +556,11 @@ fun AttachmentMenu(
                 onClick = onCameraClick
             )
             AttachmentIcon(
-                icon = Icons.Default.LocationOn,
-                label = "Location",
-                color = MaterialTheme.colorScheme.primary,
+                icon = locationIcon,
+                label = locationLabel,
+                color = locationColor,
+                isLoading = isLocationBusy,
+                enabled = !isLocationBusy && locationState != LocationActionState.SENT,
                 onClick = onLocationClick
             )
         }
@@ -440,12 +572,15 @@ fun AttachmentIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     color: Color,
+    enabled: Boolean = true,
+    isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .clickable(
+                enabled = enabled,
                 onClick = onClick,
                 role = androidx.compose.ui.semantics.Role.Button,
                 onClickLabel = "Attach $label"
@@ -456,21 +591,29 @@ fun AttachmentIcon(
             modifier = Modifier
                 .size(MeshTheme.spacing.extraGiant - MeshTheme.spacing.extraSmall)
                 .clip(CircleShape)
-                .background(color),
+                .background(if (enabled) color else color.copy(alpha = 0.5f)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.size(MeshTheme.spacing.extraLarge + MeshTheme.spacing.small)
-            )
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(MeshTheme.spacing.extraLarge + MeshTheme.spacing.small)
+                )
+            }
         }
         Spacer(modifier = Modifier.height(MeshTheme.spacing.mediumSmall))
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
         )
     }
 }

@@ -535,8 +535,13 @@ class MeshMessagingManager @Inject constructor(
         voiceMessageHandler.sendVoiceNote(targetMeshId, filePath, durationMs, chatName)
     }
 
-    suspend fun sendLocation(targetMeshId: String, chatName: String) {
-        locationMessageHandler.sendLocation(targetMeshId, chatName)
+    suspend fun sendLocation(
+        targetMeshId: String,
+        chatName: String,
+        location: com.meshlink.data.location.LocationProvider.DeviceLocation? = null,
+        messageId: String? = null
+    ): Boolean {
+        return locationMessageHandler.sendLocation(targetMeshId, chatName, location, messageId)
     }
 
     suspend fun sendReadReceipts(chatId: String) {
@@ -545,6 +550,16 @@ class MeshMessagingManager @Inject constructor(
 
     suspend fun sendSos(sosEventId: String = java.util.UUID.randomUUID().toString()) {
         broadcastHandler.sendSos(sosEventId)
+    }
+
+    suspend fun buildSosPacket(
+        sosEventId: String,
+        lat: Double?,
+        lng: Double?,
+        battery: Int?,
+        timestamp: Long
+    ): com.meshlink.domain.model.MeshPacket? {
+        return broadcastHandler.buildSosPacket(sosEventId, lat, lng, battery, timestamp)
     }
 
     suspend fun broadcastMessage(messageText: String) {
@@ -582,6 +597,7 @@ class MeshMessagingManager @Inject constructor(
                     }
                 } else {
                     connectionManager.updatePeerState(address, PeerConnectionState.SESSION_READY)
+                    retryCoordinator.triggerEvent("session_ready")
                     retryPendingMessages()
                 }
             }

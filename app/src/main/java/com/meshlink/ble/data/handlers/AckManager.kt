@@ -17,10 +17,24 @@ class AckManager @Inject constructor(
     private val chatDao: ChatDao,
     private val packetDispatcher: PacketDispatcher,
     private val deliveryTracker: DeliveryTracker,
-    private val retryCoordinator: com.meshlink.common.recovery.RetryCoordinator
+    private val retryCoordinator: com.meshlink.common.recovery.RetryCoordinator,
+    private val routingCoordinator: dagger.Lazy<com.meshlink.ble.data.RoutingCoordinator>? = null
 ) {
     companion object {
         const val MAX_BATCH_SIZE = 10
+    }
+
+    private fun isPeerMatch(senderNorm: String, chatNorm: String): Boolean {
+        if (senderNorm == chatNorm) return true
+        val rc = routingCoordinator?.get() ?: return false
+        val sMesh = rc.resolveMeshId(senderNorm) ?: senderNorm
+        val cMesh = rc.resolveMeshId(chatNorm) ?: chatNorm
+        if (sMesh == cMesh) return true
+        val sAddr = rc.resolvePeerAddress(senderNorm)
+        if (sAddr != null && sAddr.equals(chatNorm, ignoreCase = true)) return true
+        val cAddr = rc.resolvePeerAddress(chatNorm)
+        if (cAddr != null && cAddr.equals(senderNorm, ignoreCase = true)) return true
+        return false
     }
 
     suspend fun handleDeliveryAck(packet: MeshPacket) {
@@ -29,13 +43,18 @@ class AckManager @Inject constructor(
         val msg = chatDao.getMessageByUuid(packetId) ?: return
         val senderNorm = MeshIdNormalizer.canonicalize(packet.senderId)
         val chatNorm = MeshIdNormalizer.canonicalize(msg.chatId)
-        if (!msg.isFromMe || senderNorm != chatNorm) {
+        val isMatch = isPeerMatch(senderNorm, chatNorm)
+        if (!msg.isFromMe || !isMatch) {
             com.meshlink.common.logger.MeshLogger.w(
                 "AckManager",
-                "Rejected DELIVERY_ACK from $senderNorm for message $packetId (isFromMe=${msg.isFromMe}, chatId=$chatNorm)"
+                "[ACK_REJECTED] Rejected DELIVERY_ACK from $senderNorm for message $packetId (isFromMe=${msg.isFromMe}, chatId=$chatNorm)"
             )
             return
         }
+        com.meshlink.common.logger.MeshLogger.i(
+            "AckManager",
+            "[ACK_RECEIVE] messageId=$packetId sender=$senderNorm dest=$chatNorm result=PROCESSED"
+        )
         retryCoordinator.cancelRetryForPacket(packetId)
         deliveryTracker.onAckReceived(packetId)
     }
@@ -50,7 +69,8 @@ class AckManager @Inject constructor(
             val cleanId = id.trim()
             if (cleanId.isNotBlank()) {
                 val msg = chatDao.getMessageByUuid(cleanId)
-                if (msg != null && msg.isFromMe && senderNorm == MeshIdNormalizer.canonicalize(msg.chatId)) {
+                val isMatch = msg?.let { isPeerMatch(senderNorm, MeshIdNormalizer.canonicalize(it.chatId)) } ?: false
+                if (msg != null && msg.isFromMe && isMatch) {
                     retryCoordinator.cancelRetryForPacket(cleanId)
                     deliveryTracker.onReadReceiptReceived(cleanId)
                 } else if (msg != null) {
@@ -85,6 +105,7 @@ class AckManager @Inject constructor(
                 targetId = targetPeerId,
                 payload = batchPayload,
                 type = PacketType.READ_RECEIPT,
+                priority = com.meshlink.domain.model.PacketPriority.VERY_HIGH,
                 encrypted = false
             )
             packetDispatcher.dispatchSinglePacket(targetPeerId, receiptPacket)

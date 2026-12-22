@@ -42,6 +42,7 @@ interface UserRepository {
     suspend fun setMeshMode(mode: String)
 
     suspend fun getUserDisplayName(meshId: String): String
+    fun getCachedDisplayName(meshId: String): String? = null
     suspend fun getUserProfile(meshId: String): User?
     fun observeUserProfile(meshId: String): Flow<User?>
     fun observeAllUsers(): Flow<List<User>>
@@ -53,4 +54,6 @@ interface UserRepository {
         rssi: Int = 0
     )
     suspend fun updateProfilePhoto(meshId: String, photoPath: String, photoHash: String, version: Long = System.currentTimeMillis(), lastUpdated: Long = System.currentTimeMillis())
+    suspend fun isPeerCryptographicallyVerified(meshId: String): Boolean = false
+    fun observePeerVerification(meshId: String): Flow<Boolean> = kotlinx.coroutines.flow.flowOf(false)
 }

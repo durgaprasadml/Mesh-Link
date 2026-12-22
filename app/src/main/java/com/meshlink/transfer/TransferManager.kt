@@ -44,7 +44,7 @@ class TransferManager @Inject constructor(
     private val analytics: TransferAnalytics,
     private val intelligentTransportManager: IntelligentTransportManager,
     val wifiSocketTransport: com.meshlink.wifi.data.WifiSocketTransport,
-    private val wifiDirectManager: com.meshlink.wifi.manager.WifiDirectManager? = null,
+    val wifiDirectManager: com.meshlink.wifi.manager.WifiDirectManager? = null,
     private val beaconHandlerProvider: javax.inject.Provider<com.meshlink.ble.data.handlers.BeaconHandler>? = null,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
     @com.meshlink.di.ApplicationScope private val applicationScope: CoroutineScope,
@@ -443,29 +443,31 @@ class TransferManager @Inject constructor(
         return transferId
     }
 
-    private suspend fun executeAudioTransferWithRetry(session: TransferSession, file: File) = withContext(ioDispatcher) {
+    private suspend fun executeDirectWifiStreamWithRetry(session: TransferSession, file: File) = withContext(ioDispatcher) {
         val transferId = session.transferId
         val peerId = session.targetId
         val fileName = file.name
         val fileSize = file.length()
         val mimeType = session.mimeType
+        val isSos = session.priority == TransferPriority.CRITICAL || session.transferId.contains("sos", ignoreCase = true)
+        val tagPrefix = if (isSos) "SOS" else "AUDIO"
 
-        MeshLogger.i("AUDIO_SEND_START", "[AUDIO_SEND_START] transferId=$transferId peerId=$peerId file=$fileName size=${fileSize}B mime=$mimeType")
-        MeshLogger.i("AUDIO_FILE_READY", "[AUDIO_FILE_READY] transferId=$transferId path=${file.absolutePath} bytes=$fileSize mime=$mimeType checksum=${session.sha256Checksum}")
-        MeshLogger.i("AUDIO_TRANSPORT_SELECTION", "[AUDIO_TRANSPORT_SELECTION] transport=WIFI_DIRECT session=$transferId")
+        MeshLogger.i("${tagPrefix}_SEND_START", "[${tagPrefix}_SEND_START] transferId=$transferId peerId=$peerId file=$fileName size=${fileSize}B mime=$mimeType")
+        MeshLogger.i("${tagPrefix}_FILE_READY", "[${tagPrefix}_FILE_READY] transferId=$transferId path=${file.absolutePath} bytes=$fileSize mime=$mimeType checksum=${session.sha256Checksum}")
+        MeshLogger.i("${tagPrefix}_TRANSPORT_SELECTION", "[${tagPrefix}_TRANSPORT_SELECTION] transport=WIFI_DIRECT session=$transferId")
 
         session.transportUsed = TransportType.WIFI_DIRECT
         session.totalBytes = fileSize
         session.totalChunks = ((fileSize + WifiSocketTransport.AUDIO_CHUNK_SIZE - 1) / WifiSocketTransport.AUDIO_CHUNK_SIZE).toInt().coerceAtLeast(1)
 
         // Send out-of-band control META packet over BLE control mesh so receiver immediately:
-        //  1) Displays the incoming voice bubble placeholder in the chat right away
+        //  1) Displays the incoming bubble placeholder in the chat right away
         //  2) Proactively warms its Wi-Fi server socket and connects as client to GO
         try {
-            MeshLogger.i("AUDIO_CONTROL_META", "[AUDIO_CONTROL_META] Sending out-of-band META over BLE mesh for audio transfer: $transferId target=$peerId")
+            MeshLogger.i("${tagPrefix}_CONTROL_META", "[${tagPrefix}_CONTROL_META] Sending out-of-band META over BLE mesh for transfer: $transferId target=$peerId")
             sendMetaPacket(session)
         } catch (e: Exception) {
-            MeshLogger.w(TAG, "Failed to send audio control META: ${e.message}")
+            MeshLogger.w(TAG, "Failed to send control META: ${e.message}")
         }
 
         val maxAttempts = 6
@@ -475,20 +477,20 @@ class TransferManager @Inject constructor(
         for (attempt in 1..maxAttempts) {
             val currentSession = scheduler.getSession(transferId) ?: sessionRegistry.getSession(transferId)
             if (currentSession?.state == TransferState.COMPLETED) {
-                MeshLogger.i("AUDIO_COMPLETE", "[AUDIO_COMPLETE] session=$transferId already marked COMPLETED. Finishing.")
+                MeshLogger.i("${tagPrefix}_COMPLETE", "[${tagPrefix}_COMPLETE] session=$transferId already marked COMPLETED. Finishing.")
                 return@withContext
             }
 
             if (attempt > 1) {
                 val delayMs = retryDelaysMs.getOrElse(attempt - 2) { 5000L }
-                MeshLogger.i("AUDIO_RETRY", "[AUDIO_RETRY] session=$transferId attempt=$attempt/$maxAttempts delay=${delayMs}ms lastError='$lastErrorReason'")
+                MeshLogger.i("${tagPrefix}_RETRY", "[${tagPrefix}_RETRY] session=$transferId attempt=$attempt/$maxAttempts delay=${delayMs}ms lastError='$lastErrorReason'")
                 updateState(transferId, TransferState.RETRYING)
                 delay(delayMs)
             }
 
             // Step 1: Ensure Wi-Fi Direct connection & Socket readiness
             updateState(transferId, TransferState.WAITING_FOR_WIFI)
-            MeshLogger.i("AUDIO_WIFI", "[AUDIO_WIFI] session=$transferId socket=CONNECTING peerId=$peerId attempt=$attempt")
+            MeshLogger.i("${tagPrefix}_WIFI", "[${tagPrefix}_WIFI] session=$transferId socket=CONNECTING peerId=$peerId attempt=$attempt")
 
             val isP2pConnected = wifiDirectManager?.isConnected == true
             var socketReady = false
@@ -511,7 +513,7 @@ class TransferManager @Inject constructor(
 
             if (!socketReady) {
                 updateState(transferId, TransferState.SOCKET_CONNECTING)
-                MeshLogger.i("AUDIO_SOCKET", "[AUDIO_SOCKET] session=$transferId requesting Wi-Fi Direct connection (initiator=true)")
+                MeshLogger.i("${tagPrefix}_SOCKET", "[${tagPrefix}_SOCKET] session=$transferId requesting Wi-Fi Direct connection (initiator=true)")
 
                 // Fast Direct Wi-Fi Reachability: Check all candidate IPs concurrently
                 val peerDetails = wifiDirectManager?.getPeerWifiDetails(peerId)
@@ -533,14 +535,14 @@ class TransferManager @Inject constructor(
                 }
 
                 if (reachableIp != null) {
-                    MeshLogger.i("AUDIO_SOCKET", "[AUDIO_SOCKET] Found active TCP listener on $reachableIp:8988! Connecting...")
+                    MeshLogger.i("${tagPrefix}_SOCKET", "[${tagPrefix}_SOCKET] Found active TCP listener on $reachableIp:8988! Connecting...")
                     wifiSocketTransport.registerPeerMeshHost(peerId, reachableIp)
                     wifiSocketTransport.connectAsClient(reachableIp)
                     val waitStart = System.currentTimeMillis()
                     while (System.currentTimeMillis() - waitStart < 2000L) {
                         if (wifiSocketTransport.isConnected()) {
                             socketReady = true
-                            MeshLogger.i("AUDIO_SOCKET", "[AUDIO_SOCKET] Socket connected successfully to $reachableIp:8988")
+                            MeshLogger.i("${tagPrefix}_SOCKET", "[${tagPrefix}_SOCKET] Socket connected successfully to $reachableIp:8988")
                             break
                         }
                         delay(50L)
@@ -558,17 +560,17 @@ class TransferManager @Inject constructor(
                                 reqWifiConnect = true
                             )
                             onSendPacket?.invoke(wakePacket)
-                            MeshLogger.i("AUDIO_WIFI", "[AUDIO_WIFI] Sent Wi-Fi connect wake beacon to peer $peerId")
+                            MeshLogger.i("${tagPrefix}_WIFI", "[${tagPrefix}_WIFI] Sent Wi-Fi connect wake beacon to peer $peerId")
                             delay(300L)
                         }
                     } catch (e: Exception) {
-                        MeshLogger.w("AUDIO_WIFI", "Failed to send wake beacon: ${e.message}")
+                        MeshLogger.w("${tagPrefix}_WIFI", "Failed to send wake beacon: ${e.message}")
                     }
 
                     try {
                         wifiDirectManager?.ensureConnected(peerId, timeoutMs = 25_000L, isInitiator = true)
                     } catch (e: Exception) {
-                        MeshLogger.w("AUDIO_WIFI", "[AUDIO_WIFI] wifiDirectManager.ensureConnected error: ${e.message}")
+                        MeshLogger.w("${tagPrefix}_WIFI", "[${tagPrefix}_WIFI] wifiDirectManager.ensureConnected error: ${e.message}")
                     }
 
                     val socketWaitStart = System.currentTimeMillis()
@@ -597,15 +599,15 @@ class TransferManager @Inject constructor(
 
             if (!socketReady) {
                 lastErrorReason = "Wi-Fi Direct socket not ready after attempt $attempt"
-                MeshLogger.w("AUDIO_FAILURE", "[AUDIO_FAILURE] session=$transferId attempt=$attempt $lastErrorReason")
+                MeshLogger.w("${tagPrefix}_FAILURE", "[${tagPrefix}_FAILURE] session=$transferId attempt=$attempt $lastErrorReason")
                 continue
             }
 
-            MeshLogger.i("AUDIO_SOCKET", "[AUDIO_SOCKET] session=$transferId socket=CONNECTED")
+            MeshLogger.i("${tagPrefix}_SOCKET", "[${tagPrefix}_SOCKET] session=$transferId socket=CONNECTED")
 
             // Step 2: Handshake & Transfer Chunks
             updateState(transferId, TransferState.HANDSHAKING)
-            MeshLogger.i("AUDIO_HANDSHAKE", "[AUDIO_HANDSHAKE] session=$transferId state=HANDSHAKING")
+            MeshLogger.i("${tagPrefix}_HANDSHAKE", "[${tagPrefix}_HANDSHAKE] session=$transferId state=HANDSHAKING")
 
             updateState(transferId, TransferState.TRANSFERRING)
             val streamStartTime = System.currentTimeMillis()
@@ -620,7 +622,7 @@ class TransferManager @Inject constructor(
                 onProgress = { bytesTransferred, totalBytes ->
                     session.bytesTransferred = bytesTransferred
                     val pct = if (totalBytes > 0) ((bytesTransferred * 100) / totalBytes).toInt() else 0
-                    MeshLogger.d("AUDIO_CHUNK", "[AUDIO_CHUNK] session=$transferId bytes=$bytesTransferred/$totalBytes ($pct%)")
+                    MeshLogger.d("${tagPrefix}_CHUNK", "[${tagPrefix}_CHUNK] session=$transferId bytes=$bytesTransferred/$totalBytes ($pct%)")
                     updateStreamProgressThrottled(transferId, bytesTransferred, totalBytes)
                 }
             )
@@ -628,7 +630,7 @@ class TransferManager @Inject constructor(
             when (result) {
                 is AudioStreamResult.Success -> {
                     updateState(transferId, TransferState.WAITING_FOR_ACK)
-                    MeshLogger.i("AUDIO_ACK", "[AUDIO_ACK] session=$transferId ack=RECEIVED")
+                    MeshLogger.i("${tagPrefix}_ACK", "[${tagPrefix}_ACK] session=$transferId ack=RECEIVED")
                     updateState(transferId, TransferState.COMPLETING)
 
                     session.bytesTransferred = session.totalBytes
@@ -644,7 +646,7 @@ class TransferManager @Inject constructor(
                     val durationSec = durationMs / 1000.0
                     val mbps = (session.totalBytes / (1024.0 * 1024.0)) / durationSec.coerceAtLeast(0.001)
 
-                    MeshLogger.i("AUDIO_COMPLETE", "[AUDIO_COMPLETE] session=$transferId file=$fileName size=${session.totalBytes}B duration=${durationMs}ms throughput=${"%.2f".format(mbps)}MB/s retries=${attempt - 1}")
+                    MeshLogger.i("${tagPrefix}_COMPLETE", "[${tagPrefix}_COMPLETE] session=$transferId file=$fileName size=${session.totalBytes}B duration=${durationMs}ms throughput=${"%.2f".format(mbps)}MB/s retries=${attempt - 1}")
                     metrics.recordMediaTransfer(session.totalBytes, durationMs)
                     diagnostics.logTransferCompletion(transferId, session.totalBytes, durationMs, session.getAverageSpeedBytesPerSec().toDouble())
 
@@ -653,14 +655,14 @@ class TransferManager @Inject constructor(
                 }
                 is AudioStreamResult.Failed -> {
                     lastErrorReason = result.reason
-                    MeshLogger.w("AUDIO_FAILURE", "[AUDIO_FAILURE] session=$transferId attempt=$attempt failed: $lastErrorReason")
+                    MeshLogger.w("${tagPrefix}_FAILURE", "[${tagPrefix}_FAILURE] session=$transferId attempt=$attempt failed: $lastErrorReason")
                 }
             }
         }
 
         // All attempts exhausted
-        val finalReason = "Audio transfer failed after $maxAttempts attempts: $lastErrorReason"
-        MeshLogger.e("AUDIO_FAILURE", "[AUDIO_FAILURE] session=$transferId all $maxAttempts attempts exhausted. Error: $finalReason")
+        val finalReason = "$tagPrefix transfer failed after $maxAttempts attempts: $lastErrorReason"
+        MeshLogger.e("${tagPrefix}_FAILURE", "[${tagPrefix}_FAILURE] session=$transferId all $maxAttempts attempts exhausted. Error: $finalReason")
         diagnostics.logTransportUnavailable(
             packetId = transferId,
             packetType = PacketType.MEDIA_CHUNK,
@@ -673,24 +675,26 @@ class TransferManager @Inject constructor(
     private suspend fun startOutgoingTransfer(session: TransferSession) = withContext(ioDispatcher) {
         val file = File(session.filePath ?: return@withContext)
         val isAudio = session.mimeType.startsWith("audio/")
+        val isSos = session.priority == TransferPriority.CRITICAL ||
+            session.transferId.contains("sos", ignoreCase = true)
 
         if (!file.exists()) {
-            if (isAudio) {
+            if (isAudio || isSos) {
                 MeshLogger.e(
                     TAG,
-                    "[AUDIO_TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error='Source file vanished: ${file.absolutePath}' mimeType=${session.mimeType} transport=WIFI_DIRECT"
+                    "[TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error='Source file vanished: ${file.absolutePath}' mimeType=${session.mimeType} transport=WIFI_DIRECT"
                 )
             }
             failSession(session.transferId, "Source file vanished")
             return@withContext
         }
 
-        // ── AUDIO HARD SAFETY GUARD ──────────────────────────────────────────────
-        // Audio payloads MUST NEVER be transferred over BLE.
-        // Audio uses Wi-Fi Direct exclusively with automatic retry and resumability.
+        // ── HARD SAFETY GUARD ──────────────────────────────────────────────
+        // Audio and SOS payloads MUST NEVER be transferred over BLE.
+        // They use Wi-Fi Direct exclusively with automatic retry and resumability.
         // ────────────────────────────────────────────────────────────────────────
-        if (isAudio) {
-            executeAudioTransferWithRetry(session, file)
+        if (isAudio || isSos) {
+            executeDirectWifiStreamWithRetry(session, file)
             return@withContext
         }
 
@@ -701,15 +705,15 @@ class TransferManager @Inject constructor(
 
             // Send out-of-band control META packet over BLE control mesh BEFORE waiting for socket
             // so the receiver is immediately notified of incoming audio and proactively initiates Wi-Fi Direct connection.
-            if (isAudio) {
-                MeshLogger.i("AUDIO_CONTROL_META", "[AUDIO_CONTROL_META] Sending out-of-band META over mesh control plane for audio transfer: ${session.transferId} target=${session.targetId}")
+            if (isAudio || isSos) {
+                MeshLogger.i("CONTROL_META", "[CONTROL_META] Sending out-of-band META over mesh control plane: ${session.transferId} target=${session.targetId}")
                 sendMetaPacket(session)
             }
 
             // Ensure Wi-Fi Direct socket is ready.
-            // For audio: wait up to 45s (allow time for Wi-Fi Direct PBC negotiation).
+            // For audio/SOS: wait up to 45s (allow time for Wi-Fi Direct PBC negotiation).
             // For other media: wait up to 3s (existing behaviour).
-            val socketWaitTimeoutMs = if (isAudio) 45_000L else 3_000L
+            val socketWaitTimeoutMs = if (isAudio || isSos) 45_000L else 3_000L
             var socketReady = wifiSocketTransport.isConnected()
             if (!socketReady) {
                 val peerDetails = wifiDirectManager?.getPeerWifiDetails(session.targetId)
@@ -845,12 +849,12 @@ class TransferManager @Inject constructor(
                     return@withContext
                 } else {
                     // Wi-Fi stream failed.
-                    if (isAudio) {
-                        // AUDIO MUST NOT fall back to BLE — fail the transfer.
-                        val reason = "Wi-Fi Direct stream failed for audio payload. Audio MUST NOT fall back to BLE."
+                    if (isAudio || isSos) {
+                        // AUDIO and SOS MUST NOT fall back to BLE — fail the transfer.
+                        val reason = "Wi-Fi Direct stream failed for payload. BLE fallback is PROHIBITED for audio and SOS."
                         MeshLogger.e(
                             TAG,
-                            "[AUDIO_TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error=$reason mimeType=${session.mimeType} transport=WIFI_DIRECT"
+                            "[TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error=$reason mimeType=${session.mimeType} transport=WIFI_DIRECT"
                         )
                         diagnostics.logTransportUnavailable(
                             packetId = session.transferId,
@@ -875,7 +879,7 @@ class TransferManager @Inject constructor(
                 }
             } else {
                 // Wi-Fi socket not ready after waiting.
-                if (isAudio) {
+                if (isAudio || isSos) {
                     // Clean up any empty/stuck Wi-Fi Direct group so discovery is restored
                     applicationScope.launch(ioDispatcher + exceptionHandler) {
                         try {
@@ -884,13 +888,13 @@ class TransferManager @Inject constructor(
                             MeshLogger.w(TAG, "wifiDirectManager.disconnect cleanup failed: ${e.message}")
                         }
                     }
-                    // AUDIO MUST NOT fall back to BLE — fail the transfer.
-                    val reason = "Wi-Fi Direct unavailable after ${socketWaitTimeoutMs}ms wait. Audio MUST NOT fall back to BLE."
+                    // AUDIO and SOS MUST NOT fall back to BLE — fail the transfer.
+                    val reason = "Wi-Fi Direct unavailable after ${socketWaitTimeoutMs}ms wait. BLE fallback is PROHIBITED for audio and SOS."
                     MeshLogger.e(
                         TAG,
-                        "[AUDIO_TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error=$reason mimeType=${session.mimeType} transport=WIFI_DIRECT"
+                        "[TRANSFER_FAILURE] transferId=${session.transferId} peerId=${session.targetId} error=$reason mimeType=${session.mimeType} transport=WIFI_DIRECT"
                     )
-                    MeshLogger.e(TAG, "[AUDIO_WIFI_CONNECTION] state=FAILED transferId=${session.transferId}")
+                    MeshLogger.e(TAG, "[WIFI_CONNECTION] state=FAILED transferId=${session.transferId}")
                     diagnostics.logTransportUnavailable(
                         packetId = session.transferId,
                         packetType = PacketType.MEDIA_CHUNK,

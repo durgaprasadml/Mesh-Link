@@ -53,6 +53,17 @@ class DiscoveryEngine @Inject constructor(
     private val _scannedDevices = MutableStateFlow<Map<String, BleDevice>>(emptyMap())
     val scannedDevices: StateFlow<Map<String, BleDevice>> = _scannedDevices.asStateFlow()
 
+    @Volatile
+    var isHardwareScanning: Boolean = false
+        internal set
+
+    private val verifiedNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun getCachedDisplayName(meshId: String): String? {
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(meshId)
+        return verifiedNameCache[canonical] ?: verifiedNameCache[meshId]
+    }
+
     val isScanning: Boolean
         get() = scanJob?.isActive == true
 
@@ -61,21 +72,34 @@ class DiscoveryEngine @Inject constructor(
         // under an old and a new MAC for a while). Publish the freshest record per key instead of
         // whichever happens to be iterated last, otherwise a stale record can shadow the live one.
         val map = cache.getAll()
-            .groupBy { it.meshId.ifBlank { it.macAddress } }
-            .mapValues { (_, records) ->
+            .groupBy { 
+                val c = com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId)
+                if (c.isNotBlank()) c else it.macAddress
+            }
+            .mapValues { (canonicalKey, records) ->
                 val record = records.maxByOrNull { it.lastSeenMillis }!!
-                val resolvedName = record.displayName?.takeIf { it.isNotBlank() } ?: "Mesh Peer"
+                val bestDisplayName = records.mapNotNull { 
+                    it.displayName?.trim()?.takeIf { name ->
+                        name.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(name, canonicalKey)
+                    } 
+                }.firstOrNull() 
+                    ?: verifiedNameCache[canonicalKey] 
+                    ?: verifiedNameCache[record.meshId]
+                    ?: records.mapNotNull { verifiedNameCache[it.macAddress] }.firstOrNull()
+
+                val finalDisplayName = bestDisplayName ?: record.displayName?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalKey) }
+                val resolvedName = finalDisplayName ?: "Mesh Peer"
                 BleDevice(
-                    meshId = record.meshId,
+                    meshId = if (record.meshId.isNotBlank()) record.meshId else canonicalKey,
                     name = resolvedName,
                     address = record.macAddress,
                     rssi = record.smoothedRssi,
                     lastSeen = record.lastSeenMillis,
                     capabilities = record.capabilities,
-                    isConnected = records.any { it.state == PeerLifecycleState.CONNECTED },
+                    isConnected = records.any { it.state == PeerLifecycleState.CONNECTED || it.linkActive },
                     distanceMeters = record.distanceMeters,
                     distanceConfidence = record.distanceConfidence,
-                    displayName = record.displayName,
+                    displayName = finalDisplayName,
                     bluetoothDeviceName = record.bluetoothDeviceName
                 )
             }
@@ -123,6 +147,16 @@ class DiscoveryEngine @Inject constructor(
     private fun shortId(id: String): String =
         com.meshlink.util.MeshIdNormalizer.canonicalize(id).take(4).ifEmpty { "?" } + "…"
 
+    fun requestImmediateScan() {
+        if (scanJob?.isActive == true && isHardwareScanning) {
+            MeshLogger.d(TAG, "[NearbyDiscovery] Scan already actively running, no restart needed")
+            return
+        }
+        MeshLogger.d(TAG, "[NearbyDiscovery] Restarting scan cycle immediately")
+        stop()
+        start()
+    }
+
     fun start() {
         if (scanJob?.isActive == true) return
         
@@ -139,6 +173,7 @@ class DiscoveryEngine @Inject constructor(
                 // Active Scan Phase
                 try {
                     startScanAction?.invoke()
+                    isHardwareScanning = true
                     analytics.recordScanCycle()
                 } catch (e: Exception) {
                     MeshLogger.e(TAG, "[NearbyDiscovery] Failed to start hardware scan: ${e.message}")
@@ -149,6 +184,7 @@ class DiscoveryEngine @Inject constructor(
                 // Idle Phase
                 try {
                     stopScanAction?.invoke()
+                    isHardwareScanning = false
                 } catch (e: Exception) {
                     MeshLogger.e(TAG, "[NearbyDiscovery] Failed to stop hardware scan: ${e.message}")
                 }
@@ -166,6 +202,7 @@ class DiscoveryEngine @Inject constructor(
         MeshLogger.d(TAG, "[NearbyDiscovery] Stopping Discovery Engine")
         scanJob?.cancel()
         scanJob = null
+        isHardwareScanning = false
         try { stopScanAction?.invoke() } catch (_: Exception) {}
         duplicateFilter.clear()
     }
@@ -213,9 +250,29 @@ class DiscoveryEngine @Inject constructor(
         if (name.isNotBlank()) {
             record.bluetoothDeviceName = name
         }
-        // Do NOT overwrite record.name with the Bluetooth hardware phone model!
-        if (record.displayName.isNullOrBlank()) {
-            record.name = "Mesh Peer"
+
+        // Check if we already have a verified name for this canonical mesh ID
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(record.meshId.ifBlank { macAddress })
+        val cachedName = verifiedNameCache[canonical] ?: verifiedNameCache[record.meshId] ?: verifiedNameCache[macAddress]
+        if (!cachedName.isNullOrBlank()) {
+            record.displayName = cachedName
+            record.name = cachedName
+        } else if (record.displayName.isNullOrBlank()) {
+            // Check if any other record for this peer has a verified display name
+            val existingVerified = cache.getAll().firstNotNullOfOrNull { r ->
+                if (r.macAddress != macAddress && 
+                    (r.meshId.equals(record.meshId, ignoreCase = true) || 
+                     com.meshlink.util.MeshIdNormalizer.canonicalize(r.meshId) == canonical)) {
+                    r.displayName?.takeIf { d -> !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(d, canonical) }
+                } else null
+            }
+            if (existingVerified != null) {
+                record.displayName = existingVerified
+                record.name = existingVerified
+                verifiedNameCache[canonical] = existingVerified
+            } else {
+                record.name = "Mesh Peer"
+            }
         }
         record.capabilities = capabilities
         record.lastSeenMillis = System.currentTimeMillis()
@@ -255,24 +312,41 @@ class DiscoveryEngine @Inject constructor(
     fun updatePeerIdentity(identifier: String, displayName: String, canonicalMeshId: String? = null) {
         if (identifier.isBlank()) return
         val targetNorm = com.meshlink.util.MeshIdNormalizer.canonicalize(identifier)
-        val record = cache.get(identifier)
-            ?: cache.getAll().firstOrNull { 
-                it.macAddress.equals(identifier, ignoreCase = true) ||
-                it.meshId.equals(identifier, ignoreCase = true) ||
-                com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) == targetNorm
-            }
+        val canonical = canonicalMeshId?.let { com.meshlink.util.MeshIdNormalizer.canonicalize(it) } ?: targetNorm
+        val trimmedName = displayName.trim()
+        val isValidName = trimmedName.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(trimmedName, canonical)
 
-        if (record != null) {
-            val trimmedName = displayName.trim()
-            if (trimmedName.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(trimmedName, canonicalMeshId ?: record.meshId)) {
-                record.displayName = trimmedName
-                record.name = trimmedName
+        if (isValidName) {
+            verifiedNameCache[canonical] = trimmedName
+            verifiedNameCache[targetNorm] = trimmedName
+            verifiedNameCache[identifier] = trimmedName
+            if (!canonicalMeshId.isNullOrBlank()) {
+                verifiedNameCache[canonicalMeshId] = trimmedName
             }
-            if (!canonicalMeshId.isNullOrBlank() && canonicalMeshId.isNotBlank()) {
-                record.meshId = canonicalMeshId
+        }
+
+        val records = cache.getAll().filter { 
+            it.macAddress.equals(identifier, ignoreCase = true) ||
+            it.meshId.equals(identifier, ignoreCase = true) ||
+            com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) == targetNorm ||
+            com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) == canonical ||
+            com.meshlink.util.MeshIdNormalizer.canonicalize(it.macAddress) == targetNorm ||
+            com.meshlink.util.MeshIdNormalizer.canonicalize(it.macAddress) == canonical
+        }
+
+        if (records.isNotEmpty()) {
+            records.forEach { record ->
+                if (isValidName) {
+                    record.displayName = trimmedName
+                    record.name = trimmedName
+                    verifiedNameCache[record.macAddress] = trimmedName
+                }
+                if (!canonicalMeshId.isNullOrBlank() && canonicalMeshId.isNotBlank()) {
+                    record.meshId = canonicalMeshId
+                }
             }
             publishCache()
-            MeshLogger.d(TAG, "[NearbyDiscovery] Updated peer identity: mac=${record.macAddress}, meshId=${record.meshId}, displayName='${record.displayName}'")
+            MeshLogger.d(TAG, "[NearbyDiscovery] Updated peer identity: identifier=$identifier, canonical=$canonical, displayName='$trimmedName'")
         }
     }
 

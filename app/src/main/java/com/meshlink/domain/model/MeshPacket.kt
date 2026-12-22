@@ -29,7 +29,8 @@ enum class PacketType {
 }
 
 enum class PacketPriority(val level: Int) {
-    CRITICAL(4),
+    CRITICAL(5),
+    VERY_HIGH(4),
     HIGH(3),
     NORMAL(2),
     LOW(1),

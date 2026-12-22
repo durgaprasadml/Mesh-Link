@@ -37,9 +37,14 @@ class RoutingCoordinator @Inject constructor(
 
         // 1. Prefer an address that is currently connected in connectionManager
         val activeClientAddress = connectionManager.activeClients.firstOrNull { clientAddr ->
-            resolveMeshId(clientAddr) == norm
+            resolveMeshId(clientAddr) == norm || clientAddr.equals(peerIdOrAddress, ignoreCase = true)
         }
         if (activeClientAddress != null) return activeClientAddress
+
+        val connectedServerAddress = connectionManager.connectedServers.firstOrNull { serverAddr ->
+            resolveMeshId(serverAddr) == norm || serverAddr.equals(peerIdOrAddress, ignoreCase = true)
+        }
+        if (connectedServerAddress != null) return connectedServerAddress
 
         // 2. Next, look for the freshest scanned device (highest lastSeen)
         val freshestScanned = discoveryManager.scannedDevices.value.values
@@ -71,6 +76,7 @@ class RoutingCoordinator @Inject constructor(
         }
 
         val record = discoveryManager.discoveryEngine.cache.get(addressOrMeshId)
+            ?: discoveryManager.discoveryEngine.cache.getAll().firstOrNull { it.macAddress.equals(addressOrMeshId, ignoreCase = true) }
         if (record != null && record.meshId.isNotBlank()) {
             return com.meshlink.util.MeshIdNormalizer.canonicalize(record.meshId)
         }
@@ -86,8 +92,15 @@ class RoutingCoordinator @Inject constructor(
     }
 
     fun isDirectlyConnected(peerIdOrAddress: String): Boolean {
-        if (BleConstants.isBluetoothAddress(peerIdOrAddress)) return true
+        if (BleConstants.isBluetoothAddress(peerIdOrAddress)) {
+            return connectionManager.activeClients.any { it.equals(peerIdOrAddress, ignoreCase = true) } ||
+                   connectionManager.connectedServers.any { it.equals(peerIdOrAddress, ignoreCase = true) }
+        }
         val norm = com.meshlink.util.MeshIdNormalizer.canonicalize(peerIdOrAddress)
+        if (connectionManager.activeClients.any { resolveMeshId(it) == norm } ||
+            connectionManager.connectedServers.any { resolveMeshId(it) == norm }) {
+            return true
+        }
         val scanned = discoveryManager.scannedDevices.value.values.firstOrNull { com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) == norm }
         if (scanned != null) return true
         val route = meshRouter.routeTable[peerIdOrAddress] ?: meshRouter.routeTable[norm]

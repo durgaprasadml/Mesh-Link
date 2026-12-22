@@ -56,6 +56,9 @@ interface ChatDao {
     @Query("UPDATE messages SET thumbnailBase64 = :thumbnailBase64 WHERE messageId = :messageId")
     suspend fun updateMessageThumbnail(messageId: String, thumbnailBase64: String?)
 
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND messageType = 'SOS' AND latitude IS NULL AND timestamp >= :minTimestamp ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestPendingSosAnnouncementForChat(chatId: String, minTimestamp: Long): MessageEntity?
+
     @Transaction
     suspend fun updateSosMediaAttachment(
         sosEventId: String,
@@ -65,9 +68,16 @@ interface ChatDao {
         chatId: String? = null,
         chatName: String? = null
     ): MessageEntity {
+        val derivedHex = try {
+            com.meshlink.ble.data.SosAnnouncement.deriveSosIdHex(sosEventId)
+        } catch (_: Exception) { null }
+
+        val resolvedChatId = chatId ?: senderId
         val existing = getMessageByUuid(sosEventId)
+            ?: (derivedHex?.let { getMessageByUuid(it) })
             ?: getMessageByUuid("sos_$sosEventId")
             ?: if (sosEventId.startsWith("sos_")) getMessageByUuid(sosEventId.removePrefix("sos_")) else null
+            ?: (resolvedChatId?.let { getLatestPendingSosAnnouncementForChat(it, System.currentTimeMillis() - 15 * 60 * 1000L) })
         val currentJson = try {
             if (existing?.mediaPath?.startsWith("{") == true) {
                 org.json.JSONObject(existing.mediaPath)
@@ -131,13 +141,23 @@ interface ChatDao {
 
     @Transaction
     suspend fun insertMessageAndUpdateChat(message: MessageEntity, chatName: String) {
+        val derivedHex = if (message.messageType == MessageType.SOS) {
+            try {
+                com.meshlink.ble.data.SosAnnouncement.deriveSosIdHex(message.messageId)
+            } catch (_: Exception) { null }
+        } else null
+
         val existing = getMessageByUuid(message.messageId)
+            ?: (derivedHex?.let { getMessageByUuid(it) })
+            ?: (if (message.messageType == MessageType.SOS) {
+                getLatestPendingSosAnnouncementForChat(message.chatId, System.currentTimeMillis() - 15 * 60 * 1000L)
+            } else null)
         if (existing != null) {
             if (message.messageType == MessageType.SOS) {
                 val mergedPath = mergeSosMediaPath(existing.mediaPath, message.mediaPath)
                 val resolvedText = if (message.text.contains("Lat:") || !existing.text.contains("Lat:")) message.text else existing.text
                 updateMediaMessage(
-                    messageId = message.messageId,
+                    messageId = existing.messageId,
                     status = message.status,
                     text = resolvedText,
                     mediaPath = mergedPath,

@@ -46,9 +46,11 @@ class TextMessageHandler @Inject constructor(
             targetId = targetPeerId,
             payload = wrappedPayload,
             type = PacketType.TEXT,
+            priority = com.meshlink.domain.model.PacketPriority.HIGH,
             encrypted = false
         )
         val result = packetDispatcher.dispatchSinglePacket(targetPeerId, packet)
+        MeshLogger.i(TAG, "[MSG_DISPATCH] messageId=$messageId sender=$localPeerId dest=$targetPeerId type=TEXT transport=BLE result=$result")
         when (result) {
             is com.meshlink.domain.model.DispatchResult.Queued -> {
                 // Do nothing, state remains QUEUED. DeliveryTracker handles subsequent states.
@@ -72,6 +74,7 @@ class TextMessageHandler @Inject constructor(
                     targetId = packet.senderId,
                     payload = packet.packetId,
                     type = PacketType.DELIVERY_ACK,
+                    priority = com.meshlink.domain.model.PacketPriority.VERY_HIGH,
                     encrypted = false
                 )
                 packetDispatcher.dispatchSinglePacket(packet.senderId, ackPacket)
@@ -113,6 +116,7 @@ class TextMessageHandler @Inject constructor(
             messageType = MessageType.TEXT
         )
         chatDao.insertMessageAndUpdateChat(message, senderName)
+        MeshLogger.i(TAG, "[MSG_RECEIVE] messageId=${packet.packetId} sender=${packet.senderId} dest=$chatId type=TEXT transport=BLE persisted=true ackSent=true")
 
         userRepository.getLocalUser()?.let { user ->
             val localPeerId = MeshIdNormalizer.canonicalize(user.meshId)
@@ -121,6 +125,7 @@ class TextMessageHandler @Inject constructor(
                 targetId = packet.senderId,
                 payload = packet.packetId,
                 type = PacketType.DELIVERY_ACK,
+                priority = com.meshlink.domain.model.PacketPriority.VERY_HIGH,
                 encrypted = false
             )
             packetDispatcher.dispatchSinglePacket(packet.senderId, ackPacket)

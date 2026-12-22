@@ -90,6 +90,7 @@ class MediaMessageHandler @Inject constructor(
             thumbnailBase64 = thumbnailBase64
         )
         chatDao.insertMessageAndUpdateChat(message, chatName)
+        MeshLogger.i(TAG, "[MEDIA_DISPATCH] transferId=$messageId sender=$localPeerId dest=$targetPeerId type=IMAGE size=${localFile.length()}")
         transferManager.sendFile(
             file = localFile,
             senderId = localPeerId,
@@ -253,6 +254,7 @@ class MediaMessageHandler @Inject constructor(
                 mediaDurationMs = durationMs
             )
             chatDao.insertMessageAndUpdateChat(message, resolvedSenderName)
+            MeshLogger.i(TAG, "[MEDIA_RECEIVE] transferId=$completedTransferId sender=$completedSenderId mimeType=$completedMimeType persisted=true ackSent=true")
 
             NotificationHelper.showMessageNotification(context, completedSenderId, resolvedSenderName, previewText)
         }

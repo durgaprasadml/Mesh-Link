@@ -119,7 +119,7 @@ class KeyExchangeHandler @Inject constructor(
         }
 
         val fingerprint = cryptoManager.getDeviceFingerprint(signingPublicKey)
-        trustManager.updatePeerIdentity(packet.senderId, fingerprint, null)
+        trustManager.updatePeerIdentity(packet.senderId, fingerprint, null, isVerified = true)
         val trustLevel = trustManager.getTrustLevel(packet.senderId)
         if (trustLevel == TrustLevel.BLOCKED || trustLevel == TrustLevel.REVOKED) {
             MeshLogger.w(TAG, "Rejecting KEY_EXCHANGE from rogue node ${packet.senderId}")
@@ -150,8 +150,8 @@ class KeyExchangeHandler @Inject constructor(
         val address = routingCoordinator.resolvePeerAddress(packet.senderId)
         if (address != null) {
             connectionManager.updatePeerState(address, PeerConnectionState.SESSION_ESTABLISHED)
-            applicationScope.launch { onKeyExchangeComplete?.invoke() }
         }
+        applicationScope.launch { onKeyExchangeComplete?.invoke() }
 
         // Extract registered display name and photo hash from post-discovery handshake payload
         var peerDisplayName = ""
@@ -262,7 +262,7 @@ class KeyExchangeHandler @Inject constructor(
         }
 
         val fingerprint = cryptoManager.getDeviceFingerprint(signingPublicKey)
-        trustManager.updatePeerIdentity(packet.senderId, fingerprint, null)
+        trustManager.updatePeerIdentity(packet.senderId, fingerprint, null, isVerified = true)
         val trustLevel = trustManager.getTrustLevel(packet.senderId)
         if (trustLevel == TrustLevel.BLOCKED || trustLevel == TrustLevel.REVOKED) {
             MeshLogger.w(TAG, "Rejecting KEY_EXCHANGE from rogue node ${packet.senderId}")
@@ -291,8 +291,8 @@ class KeyExchangeHandler @Inject constructor(
         val address = routingCoordinator.resolvePeerAddress(packet.senderId)
         if (address != null) {
             connectionManager.updatePeerState(address, PeerConnectionState.SESSION_ESTABLISHED)
-            applicationScope.launch { onKeyExchangeComplete?.invoke() }
         }
+        applicationScope.launch { onKeyExchangeComplete?.invoke() }
 
         var isResponse = false
         if (parts.size >= 8 && parts[7] == "resp") {

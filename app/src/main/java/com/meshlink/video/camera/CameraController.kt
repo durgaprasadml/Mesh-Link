@@ -155,7 +155,7 @@ class CameraController @Inject constructor(
             )
         }
 
-        val outputDir = File(context.cacheDir, "sos_media").apply { mkdirs() }
+        val outputDir = File(context.filesDir, "sos_media").apply { mkdirs() }
         val frontFile = File(outputDir, "sos_${sosEventId}_front.jpg")
         val rearFile = File(outputDir, "sos_${sosEventId}_rear.jpg")
 

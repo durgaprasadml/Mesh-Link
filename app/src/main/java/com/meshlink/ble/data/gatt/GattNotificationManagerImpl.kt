@@ -21,21 +21,23 @@ class GattNotificationManagerImpl(
     private data class QueuedNotification(
         val char: BluetoothGattCharacteristic,
         val value: ByteArray,
-        var retryCount: Int = 0
+        val priority: Int = 0,
+        var retryCount: Int = 0,
+        val timestampMs: Long = System.currentTimeMillis()
     )
 
     private val mutex = Mutex()
     private val pendingNotifications = mutableMapOf<String, MutableList<QueuedNotification>>()
     private val activeNotifications = mutableMapOf<String, QueuedNotification>()
 
-    override fun notifyCharacteristic(device: BluetoothDevice, char: BluetoothGattCharacteristic, value: ByteArray) {
+    override fun notifyCharacteristic(device: BluetoothDevice, char: BluetoothGattCharacteristic, value: ByteArray, priority: Int) {
         val copy = BufferPool.borrowBuffer(value.size)
         System.arraycopy(value, 0, copy, 0, value.size)
         
         applicationScope.launch {
             mutex.withLock {
                 val queue = pendingNotifications.getOrPut(device.address) { mutableListOf() }
-                queue.add(QueuedNotification(char, copy))
+                queue.add(QueuedNotification(char, copy, priority))
                 flushQueueLocked(device)
             }
         }
@@ -67,12 +69,30 @@ class GattNotificationManagerImpl(
 
     @android.annotation.SuppressLint("MissingPermission")
     private fun flushQueueLocked(device: BluetoothDevice) {
-        if (activeNotifications.containsKey(device.address)) return
+        val active = activeNotifications[device.address]
+        if (active != null) {
+            val now = System.currentTimeMillis()
+            if (now - active.timestampMs >= 3000L) {
+                MeshLogger.w("GattNotificationManager", "Active notification timed out for ${device.address} after 3s, clearing active lock.")
+                activeNotifications.remove(device.address)
+                BufferPool.returnBuffer(active.value)
+            } else {
+                return
+            }
+        }
         
         val queue = pendingNotifications[device.address] ?: return
         if (queue.isEmpty()) return
         
-        val pending = queue.removeAt(0)
+        var highestIndex = 0
+        var highestPriority = queue[0].priority
+        for (i in 1 until queue.size) {
+            if (queue[i].priority > highestPriority) {
+                highestPriority = queue[i].priority
+                highestIndex = i
+            }
+        }
+        val pending = queue.removeAt(highestIndex)
         
         try {
             val server = gattServerProvider()
@@ -90,7 +110,19 @@ class GattNotificationManagerImpl(
                 MeshLogger.d("GattNotificationManager", "-> notifyCharacteristicChanged for ${device.address} started=$success size=${pending.value.size}")
                 
                 if (success) {
-                    activeNotifications[device.address] = pending
+                    val activeNotif = pending.copy(timestampMs = System.currentTimeMillis())
+                    activeNotifications[device.address] = activeNotif
+                    applicationScope.launch {
+                        delay(3000L)
+                        mutex.withLock {
+                            if (activeNotifications[device.address] === activeNotif) {
+                                MeshLogger.w("GattNotificationManager", "Watchdog: Notification sent timed out for ${device.address}. Auto-clearing active lock.")
+                                activeNotifications.remove(device.address)
+                                BufferPool.returnBuffer(activeNotif.value)
+                                flushQueueLocked(device)
+                            }
+                        }
+                    }
                 } else {
                     pending.retryCount++
                     if (pending.retryCount > 10) {

@@ -83,6 +83,73 @@ class BroadcastHandler @Inject constructor(
         return true
     }
 
+    suspend fun buildSosPacket(
+        sosEventId: String = java.util.UUID.randomUUID().toString(),
+        lat: Double? = null,
+        lng: Double? = null,
+        battery: Int? = null,
+        timestamp: Long = System.currentTimeMillis()
+    ): MeshPacket? {
+        val user = userRepository.getLocalUser() ?: return null
+        val localPeerId = MeshIdNormalizer.canonicalize(user.meshId)
+        val shareLocation = try {
+            settingsRepository?.shareLiveLocation?.firstOrNull() ?: true
+        } catch (_: Exception) { true }
+        val customTemplate = try {
+            settingsRepository?.emergencyTemplate?.firstOrNull()?.trim().orEmpty()
+        } catch (_: Exception) { "" }
+
+        val resolvedLat = if (shareLocation) lat else null
+        val resolvedLng = if (shareLocation) lng else null
+        val resolvedBattery = battery ?: locationProvider.getBatteryPercent()
+
+        val rawName = user.name.trim()
+        val displayName = if (!com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(rawName, localPeerId)) rawName else ""
+
+        val signingPubKey = try { cryptoManager?.getOrCreateSigningKey() } catch (_: Exception) { null }
+        val signature = if (signingPubKey != null && cryptoManager != null) {
+            try {
+                val dataToSign = "$sosEventId:$localPeerId:${resolvedLat ?: 0.0}:${resolvedLng ?: 0.0}:$resolvedBattery:$timestamp".toByteArray(Charsets.UTF_8)
+                android.util.Base64.encodeToString(cryptoManager.sign(dataToSign), android.util.Base64.NO_WRAP)
+            } catch (e: Exception) {
+                MeshLogger.w(TAG, "Failed to digitally sign SOS payload: ${e.message}")
+                null
+            }
+        } else null
+
+        val payloadJson = JSONObject().apply {
+            put("sosEventId", sosEventId)
+            if (resolvedLat != null && resolvedLng != null) {
+                put("lat", resolvedLat)
+                put("lng", resolvedLng)
+            }
+            if (resolvedBattery >= 0) {
+                put("battery", resolvedBattery)
+            }
+            put("timestamp", timestamp)
+            put("senderName", displayName)
+            if (signingPubKey != null && signature != null) {
+                put("signingPubKey", signingPubKey)
+                put("signature", signature)
+            }
+            if (customTemplate.isNotBlank()) {
+                put("message", customTemplate)
+            }
+        }.toString()
+
+        return MeshPacket(
+            packetId = sosEventId,
+            senderId = localPeerId,
+            targetId = "BROADCAST",
+            payload = payloadJson,
+            type = PacketType.SOS,
+            priority = com.meshlink.domain.model.PacketPriority.CRITICAL,
+            broadcastType = com.meshlink.domain.model.BroadcastType.SOS,
+            encrypted = false,
+            ttl = 1
+        )
+    }
+
     suspend fun sendSos(sosEventId: String = java.util.UUID.randomUUID().toString()) {
         val user = userRepository.getLocalUser() ?: return
         val localPeerId = MeshIdNormalizer.canonicalize(user.meshId)
@@ -96,68 +163,40 @@ class BroadcastHandler @Inject constructor(
         } catch (_: Exception) { "" }
 
         val location = if (shareLocation) locationProvider.getCurrentLocation() else null
-        val lat = if (shareLocation) (location?.latitude ?: 0.0) else 0.0
-        val lng = if (shareLocation) (location?.longitude ?: 0.0) else 0.0
+        val lat = location?.latitude
+        val lng = location?.longitude
         val battery = location?.batteryPercent ?: locationProvider.getBatteryPercent()
-
-        val rawName = user.name.trim()
-        val displayName = if (!com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(rawName, localPeerId)) rawName else ""
         val timestamp = System.currentTimeMillis()
 
-        val signingPubKey = try { cryptoManager?.getOrCreateSigningKey() } catch (_: Exception) { null }
-        val signature = if (signingPubKey != null && cryptoManager != null) {
-            try {
-                val dataToSign = "$sosEventId:$localPeerId:$lat:$lng:$battery:$timestamp".toByteArray(Charsets.UTF_8)
-                android.util.Base64.encodeToString(cryptoManager.sign(dataToSign), android.util.Base64.NO_WRAP)
-            } catch (e: Exception) {
-                MeshLogger.w(TAG, "Failed to digitally sign SOS payload: ${e.message}")
-                null
-            }
-        } else null
+        val packet = buildSosPacket(
+            sosEventId = sosEventId,
+            lat = lat,
+            lng = lng,
+            battery = battery,
+            timestamp = timestamp
+        ) ?: return
 
-        val payloadJson = JSONObject().apply {
-            put("sosEventId", sosEventId)
-            put("lat", lat)
-            put("lng", lng)
-            put("battery", battery)
-            put("timestamp", timestamp)
-            put("senderName", displayName)
-            if (signingPubKey != null && signature != null) {
-                put("signingPubKey", signingPubKey)
-                put("signature", signature)
-            }
-            if (customTemplate.isNotBlank()) {
-                put("message", customTemplate)
-            }
-        }.toString()
-
-        val packet = MeshPacket(
-            packetId = sosEventId,
-            senderId = localPeerId,
-            targetId = "BROADCAST",
-            payload = payloadJson,
-            type = PacketType.SOS,
-            priority = com.meshlink.domain.model.PacketPriority.CRITICAL,
-            broadcastType = com.meshlink.domain.model.BroadcastType.SOS,
-            encrypted = false,
-            ttl = 1
-        )
         router.routeMediaPacket(packet)
 
         val existing = chatDao.getMessageByUuid(sosEventId)
         if (existing == null) {
+            val baseText = "🚨 SOS EMERGENCY (Dispatched)" +
+                (if (lat != null && lng != null) " — Lat: $lat, Lng: $lng" else "") +
+                (if (battery >= 0) " — Battery: $battery%" else "")
+            val textWithCustom = if (customTemplate.isNotBlank()) "$baseText — $customTemplate" else baseText
+
             val outgoingMsg = MessageEntity(
                 messageId = sosEventId,
                 chatId = localPeerId,
                 senderId = localPeerId,
-                text = "🚨 SOS EMERGENCY (Dispatched) — Lat: $lat, Lng: $lng — Battery: $battery%",
-                timestamp = System.currentTimeMillis(),
+                text = textWithCustom,
+                timestamp = timestamp,
                 isFromMe = true,
                 status = DeliveryStatus.SENT,
                 messageType = MessageType.SOS,
                 latitude = lat,
                 longitude = lng,
-                batteryPercent = battery
+                batteryPercent = if (battery >= 0) battery else null
             )
             chatDao.insertMessageAndUpdateChat(outgoingMsg, "🚨 SOS Emergency")
         }
@@ -200,7 +239,7 @@ class BroadcastHandler @Inject constructor(
         }
 
         // 4. Resolve sender display name & trust status
-        val isVerified = cryptoManager?.hasPeerKey(canonicalSenderId) == true
+        val isVerified = userRepository.isPeerCryptographicallyVerified(canonicalSenderId)
         val resolvedSenderName = userRepository.getUserDisplayName(canonicalSenderId)
         val warning = if (!isVerified) " (Unverified Sender)" else ""
 
@@ -271,17 +310,19 @@ class BroadcastHandler @Inject constructor(
         val placeholderId = activeSosAnnouncements.remove(canonicalSenderId)
         val existing = chatDao.getMessageByUuid(sosEventId)
             ?: placeholderId?.let { chatDao.getMessageByUuid(it) }
-        val lat = json?.optDouble("lat", 0.0) ?: 0.0
-        val lng = json?.optDouble("lng", 0.0) ?: 0.0
-        val battery = json?.optInt("battery", -1) ?: -1
-        val payloadSenderName = json?.optString("senderName", "")?.trim() ?: ""
+
+        val lat = if (json != null && json.has("lat") && !json.isNull("lat")) json.getDouble("lat") else null
+        val lng = if (json != null && json.has("lng") && !json.isNull("lng")) json.getDouble("lng") else null
+        val battery = if (json != null && json.has("battery") && !json.isNull("battery")) json.getInt("battery") else null
+        val payloadSenderName = json?.optString("senderName", "")?.trim().orEmpty()
+        val customMsg = json?.optString("message", "")?.trim().orEmpty()
 
         // Cryptographic identity & packet integrity verification
         if (cryptoManager != null && json != null && json.has("signingPubKey") && json.has("signature")) {
             val pubKey = json.getString("signingPubKey")
             val sigBase64 = json.getString("signature")
             val payloadTs = json.optLong("timestamp", 0L)
-            val dataToVerify = "$sosEventId:$canonicalSenderId:$lat:$lng:$battery:$payloadTs".toByteArray(Charsets.UTF_8)
+            val dataToVerify = "$sosEventId:$canonicalSenderId:${lat ?: 0.0}:${lng ?: 0.0}:${battery ?: -1}:$payloadTs".toByteArray(Charsets.UTF_8)
             val sigBytes = try { android.util.Base64.decode(sigBase64, android.util.Base64.NO_WRAP) } catch (_: Exception) { ByteArray(0) }
             val isSigValid = cryptoManager.verifySignature(pubKey, dataToVerify, sigBytes)
             if (!isSigValid) {
@@ -295,37 +336,42 @@ class BroadcastHandler @Inject constructor(
         }
 
         val resolvedSenderName = userRepository.getUserDisplayName(packet.senderId)
+        val isVerified = userRepository.isPeerCryptographicallyVerified(canonicalSenderId)
+        val warning = if (!isVerified) " (Unverified Sender)" else ""
+        val baseText = "🚨 SOS EMERGENCY from $resolvedSenderName$warning" +
+            (if (lat != null && lng != null) " — Lat: $lat, Lng: $lng" else "") +
+            (if (battery != null && battery >= 0) " — Battery: $battery%" else "")
+        val finalText = if (customMsg.isNotBlank()) "$baseText — $customMsg" else baseText
         val chatId = canonicalSenderId
 
         if (existing != null) {
-            if (existing.latitude != null && existing.longitude != null) {
+            if (existing.latitude != null && existing.longitude != null && (customMsg.isBlank() || existing.text.contains(customMsg))) {
                 MeshLogger.w(TAG, "SOS message $sosEventId already persisted with coordinates; ignoring replay")
                 return
             }
-            // If already exists as placeholder from announcement or media, update details while preserving existing mediaPath
             if (existing.messageId != sosEventId) {
                 chatDao.deleteMessage(existing.messageId)
             }
             val updatedMessage = existing.copy(
                 messageId = sosEventId,
-                text = "🚨 SOS EMERGENCY from $resolvedSenderName — Lat: $lat, Lng: $lng — Battery: $battery%",
-                latitude = lat,
-                longitude = lng,
-                batteryPercent = battery,
+                text = finalText,
+                latitude = lat ?: existing.latitude,
+                longitude = lng ?: existing.longitude,
+                batteryPercent = battery ?: existing.batteryPercent,
                 status = DeliveryStatus.DELIVERED
             )
             chatDao.insertMessageAndUpdateChat(updatedMessage, "🚨 $resolvedSenderName")
 
-            val alertText = "🚨 SOS EMERGENCY: Lat $lat, Lng $lng — Battery: $battery%"
+            val alertText = "🚨 SOS EMERGENCY: " + (if (lat != null && lng != null) "Lat $lat, Lng $lng" else "") + (if (battery != null) " — Battery: $battery%" else "")
             NotificationHelper.showSosNotification(
                 context = context,
                 sosEventId = sosEventId,
-                senderId = packet.senderId,
+                senderId = canonicalSenderId,
                 senderName = resolvedSenderName,
                 alertText = alertText,
-                latitude = lat,
-                longitude = lng,
-                batteryPercent = battery
+                latitude = lat ?: existing.latitude,
+                longitude = lng ?: existing.longitude,
+                batteryPercent = battery ?: existing.batteryPercent
             )
             return
         }
@@ -334,7 +380,7 @@ class BroadcastHandler @Inject constructor(
             messageId = sosEventId,
             chatId = chatId,
             senderId = packet.senderId,
-            text = "🚨 SOS EMERGENCY from $resolvedSenderName — Lat: $lat, Lng: $lng — Battery: $battery%",
+            text = finalText,
             timestamp = System.currentTimeMillis(),
             isFromMe = false,
             status = DeliveryStatus.DELIVERED,

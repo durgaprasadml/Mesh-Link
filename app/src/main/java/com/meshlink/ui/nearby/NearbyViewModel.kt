@@ -82,8 +82,11 @@ class NearbyViewModel @Inject constructor(
 
                 val profile = userRepository.getUserProfile(canonicalId) ?: userRepository.getUserProfile(device.meshId)
                 val rawDisplayName = device.displayName?.trim()
-                val cachedProfileName = userRepository.getUserDisplayName(canonicalId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                val cachedProfileName = userRepository.getCachedDisplayName(canonicalId)?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    ?: userRepository.getUserDisplayName(canonicalId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    ?: userRepository.getCachedDisplayName(device.meshId)?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
                     ?: userRepository.getUserDisplayName(device.meshId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    ?: userRepository.getCachedDisplayName(device.address)?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
                     ?: userRepository.getUserDisplayName(device.address).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
 
                 val finalDisplayName = if (!rawDisplayName.isNullOrBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(rawDisplayName, canonicalId)) {
@@ -92,6 +95,10 @@ class NearbyViewModel @Inject constructor(
                     cachedProfileName
                 } else {
                     null
+                }
+
+                if (finalDisplayName == null) {
+                    resolvePeerNameAsync(canonicalId, device.address)
                 }
 
                 // Strictly use Mesh-Link profile display name; never fall back to smartphone hardware/device model!
@@ -118,8 +125,15 @@ class NearbyViewModel @Inject constructor(
 
                 if (!mergedDevices.containsKey(canonicalId)) {
                     val profile = userRepository.getUserProfile(canonicalId) ?: userRepository.getUserProfile(node.nodeId)
-                    val resolvedName = userRepository.getUserDisplayName(canonicalId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    val resolvedName = userRepository.getCachedDisplayName(canonicalId)?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                        ?: userRepository.getUserDisplayName(canonicalId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                        ?: userRepository.getCachedDisplayName(node.nodeId)?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
                         ?: userRepository.getUserDisplayName(node.nodeId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    
+                    if (resolvedName == null) {
+                        resolvePeerNameAsync(canonicalId, node.nodeId)
+                    }
+
                     val finalName = resolvedName ?: "Mesh Peer"
                     mergedDevices[canonicalId] = BleDevice(
                         meshId = node.nodeId,
@@ -248,6 +262,25 @@ class NearbyViewModel @Inject constructor(
                 MeshLogger.e("NearbyViewModel", "Exception connecting to ${device.address}: ${e.message}", e)
                 _errorMessage.value = "Connection error: ${e.message}"
                 onError(e.message ?: "Unknown connection error")
+            }
+        }
+    }
+
+    private val pendingLookups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun resolvePeerNameAsync(canonicalId: String, rawAddress: String?) {
+        if (!pendingLookups.add(canonicalId)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val resolved = userRepository.getUserDisplayName(canonicalId).takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) }
+                    ?: (rawAddress?.let { userRepository.getUserDisplayName(it) }?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId) })
+                if (!resolved.isNullOrBlank()) {
+                    userRepository.saveOrUpdatePeerProfile(meshId = canonicalId, name = resolved)
+                }
+            } catch (e: Exception) {
+                com.meshlink.common.logger.MeshLogger.d("NearbyViewModel", "Async name lookup failed for $canonicalId: ${e.message}")
+            } finally {
+                pendingLookups.remove(canonicalId)
             }
         }
     }

@@ -226,20 +226,43 @@ class IntelligentTransportManager @Inject constructor(
                 }
                 fallbackBleResult
             } else if (isSosPayload) {
-                // SOS: Wi-Fi Direct unavailable — DO NOT fall back to BLE.
-                MeshLogger.e(
-                    TAG,
-                    "[SOS_TRANSFER_FAILURE] Wi-Fi Direct unavailable for SOS payload packet ${packet.packetId}. " +
-                    "BLE fallback is PROHIBITED for SOS payloads. Must wait for Wi-Fi Direct connection."
-                )
-                diagnostics.logTransportUnavailable(
-                    packetId = packet.packetId,
-                    packetType = packet.type,
-                    requestedRoute = RouteType.WIFI_DIRECT,
-                    reason = "Wi-Fi Direct unavailable for SOS payload. BLE fallback prohibited."
-                )
-                healthMonitor.recordWifiTxResult(false)
-                MeshResult.Error(MeshError.TransportError("Wi-Fi Direct unavailable for SOS payload. BLE fallback prohibited."))
+                // Wait briefly for active Wi-Fi Direct connection to finish establishing
+                val waitStart = System.currentTimeMillis()
+                var connected = false
+                while (System.currentTimeMillis() - waitStart < 10_000L) {
+                    if (isWifiAvailable()) {
+                        connected = true
+                        break
+                    }
+                    delay(200L)
+                }
+
+                if (connected) {
+                    val wifiResult = sendOverWifiWithRetry(packet, includeAddress, excludeAddress)
+                    if (wifiResult is MeshResult.Success) {
+                        metrics.recordWifiPacket(payloadSize.toInt())
+                        healthMonitor.recordWifiTxResult(true, bytes = payloadSize.toInt())
+                        wifiResult
+                    } else {
+                        healthMonitor.recordWifiTxResult(false)
+                        wifiResult
+                    }
+                } else {
+                    // SOS: Wi-Fi Direct unavailable after wait — DO NOT fall back to BLE.
+                    MeshLogger.e(
+                        TAG,
+                        "[SOS_TRANSFER_FAILURE] Wi-Fi Direct unavailable for SOS payload packet ${packet.packetId}. " +
+                        "BLE fallback is PROHIBITED for SOS payloads. Must wait for Wi-Fi Direct connection."
+                    )
+                    diagnostics.logTransportUnavailable(
+                        packetId = packet.packetId,
+                        packetType = packet.type,
+                        requestedRoute = RouteType.WIFI_DIRECT,
+                        reason = "Wi-Fi Direct unavailable for SOS payload. BLE fallback prohibited."
+                    )
+                    healthMonitor.recordWifiTxResult(false)
+                    MeshResult.Error(MeshError.TransportError("Wi-Fi Direct unavailable for SOS payload. BLE fallback prohibited."))
+                }
             } else if (isAudioPayload) {
                 // Audio: Wi-Fi Direct unavailable — DO NOT fall back to BLE.
                 MeshLogger.e(

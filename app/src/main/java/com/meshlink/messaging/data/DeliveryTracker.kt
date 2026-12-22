@@ -24,7 +24,7 @@ class DeliveryTracker @Inject constructor(
 ) {
     companion object {
         private const val TAG = "DeliveryTracker"
-        const val DELIVERY_TIMEOUT_MS = 30_000L
+        const val DELIVERY_TIMEOUT_MS = 8_000L
     }
 
     private val timeoutJobs = ConcurrentHashMap<String, Job>()
@@ -54,7 +54,12 @@ class DeliveryTracker @Inject constructor(
             is PacketFailed -> {
                 cancelTimeout(event.packetId)
                 stateMachine.transitionToWaitingForRoute(event.packetId)
-                MeshLogger.w(TAG, "Packet ${event.packetId} transmission failed: ${event.cause?.message}. Transitioned to WAITING_FOR_ROUTE")
+                MeshLogger.w(TAG, "Packet ${event.packetId} transmission failed: ${event.cause?.message}. Triggering immediate retry")
+                try {
+                    retryCoordinatorProvider?.get()?.triggerImmediateRetryForPacket(event.packetId)
+                } catch (e: Exception) {
+                    MeshLogger.e(TAG, "Failed to trigger immediate retry for failed packet ${event.packetId}", e)
+                }
             }
         }
     }
@@ -63,11 +68,11 @@ class DeliveryTracker @Inject constructor(
         cancelTimeout(packetId)
         timeoutJobs[packetId] = applicationScope.launch {
             delay(DELIVERY_TIMEOUT_MS)
-            MeshLogger.w(TAG, "Delivery ACK timeout for packet $packetId - transitioning to RETRYING")
+            MeshLogger.w(TAG, "Delivery ACK timeout for packet $packetId - transitioning to RETRYING and triggering immediate retry")
             timeoutJobs.remove(packetId)
             stateMachine.transitionToRetrying(packetId)
             try {
-                retryCoordinatorProvider?.get()?.triggerRetry(packetId)
+                retryCoordinatorProvider?.get()?.triggerImmediateRetryForPacket(packetId)
             } catch (e: Exception) {
                 MeshLogger.e(TAG, "Failed to trigger retry from DeliveryTracker for $packetId", e)
             }

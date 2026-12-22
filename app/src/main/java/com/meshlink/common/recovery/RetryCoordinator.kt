@@ -183,15 +183,21 @@ class RetryCoordinator @Inject constructor(
 
     private fun retrySingleMessage(msg: com.meshlink.database.data.local.MessageEntity, isImmediate: Boolean) {
         val messageId = msg.messageId
-        if (scheduledJobs[messageId]?.isActive == true) {
-            MeshLogger.d(TAG, "Retry job already active for $messageId; skipping duplicate schedule")
-            return
+        val existingJob = scheduledJobs[messageId]
+        if (existingJob?.isActive == true) {
+            if (isImmediate) {
+                MeshLogger.d(TAG, "Cancelling active delayed job for $messageId to execute immediate retry")
+                existingJob.cancel()
+            } else {
+                MeshLogger.d(TAG, "Retry job already active for $messageId; skipping duplicate schedule")
+                return
+            }
         }
 
         val attempt = (retryAttemptMap[messageId] ?: 0) + 1
         retryAttemptMap[messageId] = attempt
 
-        val delayMs = if (isImmediate && attempt <= 1) 0L else intelligentRetryEngine.calculateRetryDelay(attempt)
+        val delayMs = if (isImmediate) 0L else intelligentRetryEngine.calculateRetryDelay(attempt)
 
         scheduledJobs[messageId] = applicationScope.launch {
             if (delayMs > 0) {

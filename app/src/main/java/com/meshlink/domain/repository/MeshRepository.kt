@@ -53,9 +53,19 @@ interface MeshRepository {
     suspend fun sendVoiceNote(targetMeshId: String, filePath: String, durationMs: Long, chatName: String)
     suspend fun dispatchVoiceNote(targetMeshId: String, filePath: String, durationMs: Long, chatName: String): MeshResult<Unit>
 
-    @Deprecated("Use dispatchLocation instead", ReplaceWith("dispatchLocation(targetMeshId, chatName)"))
-    suspend fun sendLocation(targetMeshId: String, chatName: String)
-    suspend fun dispatchLocation(targetMeshId: String, chatName: String): MeshResult<Unit>
+    @Deprecated("Use dispatchLocation instead", ReplaceWith("dispatchLocation(targetMeshId, chatName, location, messageId)"))
+    suspend fun sendLocation(
+        targetMeshId: String,
+        chatName: String,
+        location: com.meshlink.data.location.LocationProvider.DeviceLocation? = null,
+        messageId: String? = null
+    )
+    suspend fun dispatchLocation(
+        targetMeshId: String,
+        chatName: String,
+        location: com.meshlink.data.location.LocationProvider.DeviceLocation? = null,
+        messageId: String? = null
+    ): MeshResult<Unit>
 
     @Deprecated("Use dispatchReadReceipts instead", ReplaceWith("dispatchReadReceipts(chatId)"))
     suspend fun sendReadReceipts(chatId: String)

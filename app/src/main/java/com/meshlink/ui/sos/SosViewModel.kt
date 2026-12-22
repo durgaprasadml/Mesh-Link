@@ -30,6 +30,13 @@ import com.meshlink.video.camera.CameraController
 import java.io.File
 import java.util.UUID
 
+import com.meshlink.domain.repository.UserRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
 enum class SosStatus {
     SAFE,
     ACTIVATING,
@@ -78,6 +85,7 @@ data class SosUiState(
     val isWifiDirectEnabled: Boolean = true,
     val meshHealth: String = "Excellent",
     val nearbyResponders: List<BleDevice> = emptyList(),
+    val isDiscovering: Boolean = false,
     val relaysReached: Int = 0,
     val errorMessage: String? = null,
     val isFlashlightOn: Boolean = false,
@@ -92,8 +100,47 @@ class SosViewModel @Inject constructor(
     private val meshRepository: MeshRepository,
     private val locationProvider: LocationProvider,
     @ApplicationContext private val context: Context,
-    private val cameraController: CameraController
+    private val cameraController: CameraController,
+    private val userRepository: UserRepository,
+    @com.meshlink.di.IoDispatcher private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
+
+    // Secondary constructor for existing tests that omit userRepository
+    constructor(
+        meshRepository: MeshRepository,
+        locationProvider: LocationProvider,
+        context: Context,
+        cameraController: CameraController
+    ) : this(
+        meshRepository,
+        locationProvider,
+        context,
+        cameraController,
+        object : UserRepository {
+            override suspend fun getLocalUser(): com.meshlink.domain.model.User? = null
+            override val localUser: Flow<com.meshlink.domain.model.User?> = flowOf(null)
+            override suspend fun updateUserName(name: String) {}
+            override suspend fun updateProfile(name: String, aboutMe: String?, avatarUri: String?) {}
+            override val hasProfile: Flow<Boolean> = flowOf(true)
+            @Deprecated("Use setupProfile instead", ReplaceWith("setupProfile(name, avatarUri)"))
+            override suspend fun createProfile(name: String, avatarUri: String?): Result<Unit> = Result.success(Unit)
+            override suspend fun setupProfile(name: String, avatarUri: String?): com.meshlink.domain.model.MeshResult<Unit> = com.meshlink.domain.model.MeshResult.Success(Unit)
+            override val isEncryptionEnabled: Flow<Boolean> = flowOf(true)
+            override suspend fun setEncryptionEnabled(enabled: Boolean) {}
+            override val isOnlineVisible: Flow<Boolean> = flowOf(true)
+            override suspend fun setOnlineVisible(visible: Boolean) {}
+            override val meshMode: Flow<String> = flowOf("mesh")
+            override suspend fun setMeshMode(mode: String) {}
+            override suspend fun getUserDisplayName(meshId: String): String = "Nearby Mesh Device"
+            override suspend fun getUserProfile(meshId: String): com.meshlink.domain.model.User? = null
+            override fun observeUserProfile(meshId: String): Flow<com.meshlink.domain.model.User?> = flowOf(null)
+            override fun observeAllUsers(): Flow<List<com.meshlink.domain.model.User>> = flowOf(emptyList())
+            override suspend fun saveOrUpdatePeerProfile(meshId: String, name: String, publicKey: String?, lastSeen: Long, rssi: Int) {}
+            override suspend fun updateProfilePhoto(meshId: String, photoPath: String, photoHash: String, version: Long, lastUpdated: Long) {}
+            override fun getCachedDisplayName(meshId: String): String? = null
+        },
+        Dispatchers.IO
+    )
 
     private val _uiState = MutableStateFlow(SosUiState())
     val uiState: StateFlow<SosUiState> = _uiState.asStateFlow()
@@ -102,20 +149,122 @@ class SosViewModel @Inject constructor(
     private var sosJob: kotlinx.coroutines.Job? = null
     private var retryJob: kotlinx.coroutines.Job? = null
     private var currentPendingSosId: String? = null
+    private val pendingLookups = ConcurrentHashMap.newKeySet<String>()
 
     init {
         checkReadiness()
         refreshLocation()
-        
-        viewModelScope.launch {
-            meshRepository.scannedDevices.collect { devices ->
-                _uiState.update { it.copy(nearbyResponders = devices.values.toList()) }
-            }
-        }
+        startNearbyDiscovery()
+        observeScannedDevices()
 
         viewModelScope.launch {
             EmergencyAlarmManager.isAlarmPlaying.collect { isPlaying ->
                 _uiState.update { it.copy(isAlarmPlaying = isPlaying) }
+            }
+        }
+    }
+
+    fun startNearbyDiscovery() {
+        val isBle = com.meshlink.ui.components.isBluetoothPermissionGranted(context) &&
+                    com.meshlink.ui.components.isBluetoothEnabled(context)
+        _uiState.update { it.copy(isBleReady = isBle, isBleEnabled = isBle, isDiscovering = isBle) }
+        if (isBle) {
+            viewModelScope.launch {
+                try {
+                    meshRepository.startScanning()
+                } catch (e: Exception) {
+                    MeshLogger.w("SosViewModel", "Error starting BLE scanning: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun observeScannedDevices() {
+        viewModelScope.launch {
+            meshRepository.scannedDevices.collect { rawDevices ->
+                val localUser = userRepository.getLocalUser()
+                val localCanonicalId = localUser?.let { com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId) }
+                val localShortId = localUser?.let {
+                    try {
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
+                        val hashBytes = digest.digest(com.meshlink.util.MeshIdNormalizer.canonicalize(it.meshId).toByteArray(Charsets.UTF_8))
+                        hashBytes.copyOf(8).joinToString("") { b -> "%02x".format(b) }
+                    } catch (_: Exception) { null }
+                }
+
+                val deduplicated = mutableMapOf<String, BleDevice>()
+                rawDevices.values.forEach { device ->
+                    val canonicalId = com.meshlink.util.MeshIdNormalizer.canonicalize(device.meshId.ifBlank { device.address })
+                    if (canonicalId.isBlank()) return@forEach
+
+                    // Exclude local user's own device
+                    if (localCanonicalId != null && (canonicalId.equals(localCanonicalId, ignoreCase = true) ||
+                        (localShortId != null && canonicalId.equals(localShortId, ignoreCase = true)))) {
+                        return@forEach
+                    }
+
+                    // Display name resolution:
+                    // 1. Direct device display name
+                    val rawDisplayName = device.displayName?.trim()?.takeIf {
+                        it.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId)
+                    }
+                    // 2. Synchronous cached repository name
+                    val cachedName = rawDisplayName ?: userRepository.getCachedDisplayName(canonicalId)?.takeIf {
+                        !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId)
+                    }
+
+                    val finalDisplayName = cachedName
+                    val fallbackName = device.name.trim().takeIf {
+                        it.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, canonicalId)
+                    } ?: "Nearby Mesh Device"
+
+                    val resolvedDevice = device.copy(
+                        name = finalDisplayName ?: fallbackName,
+                        displayName = finalDisplayName
+                    )
+
+                    // Keep freshest record for this canonical peer ID
+                    val existing = deduplicated[canonicalId]
+                    if (existing == null || device.lastSeen >= existing.lastSeen) {
+                        deduplicated[canonicalId] = resolvedDevice
+                    }
+
+                    // Trigger async background resolution if name is not yet resolved
+                    if (finalDisplayName == null) {
+                        resolvePeerNameAsync(canonicalId)
+                    }
+                }
+
+                val sorted = deduplicated.values.sortedByDescending { it.rssi }
+                _uiState.update { it.copy(nearbyResponders = sorted) }
+            }
+        }
+    }
+
+    private fun resolvePeerNameAsync(canonicalId: String) {
+        if (!pendingLookups.add(canonicalId)) return
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val resolved = userRepository.getUserDisplayName(canonicalId)
+                if (resolved.isNotBlank() && !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(resolved, canonicalId)) {
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { current ->
+                            val updated = current.nearbyResponders.map { dev ->
+                                val devCanonical = com.meshlink.util.MeshIdNormalizer.canonicalize(dev.meshId.ifBlank { dev.address })
+                                if (devCanonical.equals(canonicalId, ignoreCase = true)) {
+                                    dev.copy(name = resolved, displayName = resolved)
+                                } else {
+                                    dev
+                                }
+                            }
+                            current.copy(nearbyResponders = updated)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                MeshLogger.d("SosViewModel", "Async name lookup failed for $canonicalId: ${e.message}")
+            } finally {
+                pendingLookups.remove(canonicalId)
             }
         }
     }

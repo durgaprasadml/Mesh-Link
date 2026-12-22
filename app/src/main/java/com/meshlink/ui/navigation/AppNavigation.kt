@@ -153,6 +153,7 @@ fun AppNavigation(
             PermissionHandler(
                 onPermissionsGranted = {
                     MeshLogger.d("AppNavigation", "Permissions granted -> transition to MAIN_APP")
+                    viewModel.onPermissionsGranted()
                     startupState = StartupState.MAIN_APP
                 }
             )
@@ -167,6 +168,7 @@ fun AppNavigation(
                 PermissionHandler(
                     onPermissionsGranted = {
                         MeshLogger.d("AppNavigation", "Radios re-enabled at runtime -> gate dismissed, showing MAIN_APP")
+                        viewModel.onPermissionsGranted()
                     }
                 )
             } else {

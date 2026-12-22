@@ -6,6 +6,7 @@ package com.meshlink.ble.data.gatt
 data class PendingClientWrite(
     val address: String,
     val bytes: ByteArray,
+    val priority: Int = 0,
     var retryCount: Int = 0,
     var nextAttemptTime: Long = 0L
 ) {

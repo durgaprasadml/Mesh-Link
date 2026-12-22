@@ -67,7 +67,8 @@ class TrustManager @Inject constructor(
     }
 
     fun getTrustLevel(peerId: String): TrustLevel {
-        val entity = trustCache[peerId] ?: return TrustLevel.UNKNOWN
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        val entity = trustCache[canonical] ?: trustCache[peerId] ?: return TrustLevel.UNKNOWN
         return try {
             TrustLevel.valueOf(entity.trustLevel)
         } catch (e: Exception) {
@@ -76,11 +77,13 @@ class TrustManager @Inject constructor(
     }
 
     fun getTrustScore(peerId: String): Int {
-        return trustCache[peerId]?.trustScore ?: 50
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        return (trustCache[canonical] ?: trustCache[peerId])?.trustScore ?: 50
     }
 
     fun getVerificationStatus(peerId: String): VerificationStatus {
-        val entity = trustCache[peerId] ?: return VerificationStatus.NOT_VERIFIED
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        val entity = trustCache[canonical] ?: trustCache[peerId] ?: return VerificationStatus.NOT_VERIFIED
         return try {
             VerificationStatus.valueOf(entity.verificationStatus)
         } catch (e: Exception) {
@@ -88,18 +91,29 @@ class TrustManager @Inject constructor(
         }
     }
 
+    fun isPeerVerified(peerId: String): Boolean {
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        val entity = trustCache[canonical] ?: trustCache[peerId] ?: return false
+        val status = try { VerificationStatus.valueOf(entity.verificationStatus) } catch (_: Exception) { VerificationStatus.NOT_VERIFIED }
+        val level = try { TrustLevel.valueOf(entity.trustLevel) } catch (_: Exception) { TrustLevel.UNKNOWN }
+        return (status == VerificationStatus.VERIFIED || level.isVerified()) && !level.isBlockedOrRevoked()
+    }
+
     fun getHighestProtocol(peerId: String): Int {
-        return trustCache[peerId]?.keyVersion ?: 1
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
+        return (trustCache[canonical] ?: trustCache[peerId])?.keyVersion ?: 1
     }
 
     fun updateHighestProtocol(peerId: String, protocolVersion: Int) {
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
         applicationScope.launch(ioDispatcher) {
             try {
-                val entity = trustCache[peerId] ?: return@launch
+                val entity = trustCache[canonical] ?: trustCache[peerId] ?: return@launch
                 if (protocolVersion > entity.keyVersion) {
                     val updatedEntity = entity.copy(keyVersion = protocolVersion)
                     trustDao.updatePeerTrust(updatedEntity)
                     trustCache[peerId] = updatedEntity
+                    if (canonical.isNotBlank()) trustCache[canonical] = updatedEntity
                 }
             } catch (e: Exception) {
                 MeshLogger.e(TAG, "Failed to update highest protocol: ${e.message}")
@@ -110,10 +124,16 @@ class TrustManager @Inject constructor(
     /**
      * Called when a peer reconnects or presents a new identity/fingerprint.
      */
-    fun updatePeerIdentity(peerId: String, fingerprint: String, deviceUUID: String? = null) {
+    fun updatePeerIdentity(
+        peerId: String,
+        fingerprint: String,
+        deviceUUID: String? = null,
+        isVerified: Boolean = false
+    ) {
+        val canonical = com.meshlink.util.MeshIdNormalizer.canonicalize(peerId)
         applicationScope.launch(ioDispatcher) {
             try {
-                val existingEntity = trustCache[peerId]
+                val existingEntity = trustCache[canonical] ?: trustCache[peerId]
                 
                 // Detect Identity Change
                 if (existingEntity != null && existingEntity.fingerprint != null && existingEntity.fingerprint != fingerprint) {
@@ -128,13 +148,14 @@ class TrustManager @Inject constructor(
                     )
                     trustDao.updatePeerTrust(updatedEntity)
                     trustCache[peerId] = updatedEntity
+                    if (canonical.isNotBlank()) trustCache[canonical] = updatedEntity
                     updateTrustStatesFlow()
                     return@launch
                 }
 
                 // Detect Duplicate Fingerprint (another peer using the same fingerprint)
                 val duplicate = trustDao.getPeerByFingerprint(fingerprint)
-                if (duplicate != null && duplicate.peerId != peerId) {
+                if (duplicate != null && duplicate.peerId != peerId && duplicate.peerId != canonical) {
                     securityMonitor.reportEvent(peerId, SecurityEvent.DuplicateFingerprint(peerId, duplicate.peerId))
                     // Block both peers to be safe
                     blockPeer(peerId)
@@ -143,8 +164,11 @@ class TrustManager @Inject constructor(
                 }
 
                 if (existingEntity == null) {
+                    val initialTrustLevel = if (isVerified) TrustLevel.VERIFIED.name else TrustLevel.DISCOVERED.name
+                    val initialVerStatus = if (isVerified) VerificationStatus.VERIFIED.name else VerificationStatus.NOT_VERIFIED.name
+                    val initialScore = if (isVerified) 100 else 50
                     val newEntity = TrustEntity(
-                        peerId = peerId,
+                        peerId = if (canonical.isNotBlank()) canonical else peerId,
                         deviceUUID = deviceUUID,
                         fingerprint = fingerprint,
                         firstSeen = System.currentTimeMillis(),
@@ -152,22 +176,34 @@ class TrustManager @Inject constructor(
                         lastIPAddress = null,
                         lastBLEAddress = null,
                         keyVersion = 1,
-                        trustLevel = TrustLevel.DISCOVERED.name,
-                        verificationStatus = VerificationStatus.NOT_VERIFIED.name,
-                        trustScore = 50, // Start neutral
+                        trustLevel = initialTrustLevel,
+                        verificationStatus = initialVerStatus,
+                        trustScore = initialScore,
                         identityHistory = "[]"
                     )
                     trustDao.insertOrUpdatePeerTrust(newEntity)
                     trustCache[peerId] = newEntity
+                    if (canonical.isNotBlank()) trustCache[canonical] = newEntity
                     updateTrustStatesFlow()
                 } else {
+                    val shouldUpgradeVerification = isVerified && existingEntity.verificationStatus != VerificationStatus.VERIFIED.name
+                    val newVerStatus = if (shouldUpgradeVerification) VerificationStatus.VERIFIED.name else existingEntity.verificationStatus
+                    val newTrustLevel = if (shouldUpgradeVerification && (existingEntity.trustLevel == TrustLevel.DISCOVERED.name || existingEntity.trustLevel == TrustLevel.UNKNOWN.name)) {
+                        TrustLevel.VERIFIED.name
+                    } else existingEntity.trustLevel
+                    val newScore = if (shouldUpgradeVerification) maxOf(existingEntity.trustScore, 85) else existingEntity.trustScore
+
                     val updatedEntity = existingEntity.copy(
                         lastSeen = System.currentTimeMillis(),
                         fingerprint = fingerprint,
-                        deviceUUID = deviceUUID ?: existingEntity.deviceUUID
+                        deviceUUID = deviceUUID ?: existingEntity.deviceUUID,
+                        verificationStatus = newVerStatus,
+                        trustLevel = newTrustLevel,
+                        trustScore = newScore
                     )
                     trustDao.updatePeerTrust(updatedEntity)
                     trustCache[peerId] = updatedEntity
+                    if (canonical.isNotBlank()) trustCache[canonical] = updatedEntity
                 }
             } catch (e: Exception) {
                 MeshLogger.e(TAG, "Error updating peer identity: ${e.message}")

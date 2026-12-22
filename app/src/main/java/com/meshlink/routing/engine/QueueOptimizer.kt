@@ -26,17 +26,19 @@ class QueueOptimizer @Inject constructor() {
 
     /**
      * Maps legacy packet types to priority levels as a tie-breaker.
-     * 1: Emergency / Critical
-     * 2: Real-time Media (Voice/Video)
-     * 3: Normal Messages
-     * 4: Background Sync / Bulk Transfer
+     * 1: Emergency / SOS
+     * 2: ACKs / Control Packets
+     * 3: Interactive Messages (Text, Location)
+     * 4: Media Metadata
+     * 5: Media / File Chunks
      */
     private fun getLegacyPriorityScore(type: PacketType): Int {
         return when (type) {
-            PacketType.SOS, PacketType.DELIVERY_ACK, PacketType.READ_RECEIPT, PacketType.MEDIA_ACK, PacketType.MEDIA_NACK, PacketType.KEY_EXCHANGE, PacketType.SESSION_REKEY, PacketType.BEACON -> 1
-            PacketType.VOICE_SIGNAL, PacketType.VOICE_FRAME, PacketType.VIDEO_SIGNAL, PacketType.VIDEO_FRAME -> 2
-            PacketType.TEXT, PacketType.LOCATION, PacketType.INCIDENT_REPORT, PacketType.CHECK_IN -> 3
-            PacketType.MEDIA_META, PacketType.MEDIA_CHUNK, PacketType.RESOURCE_SYNC, PacketType.FORM_SYNC, PacketType.MAP_SYNC -> 4
+            PacketType.SOS -> 1
+            PacketType.DELIVERY_ACK, PacketType.READ_RECEIPT, PacketType.MEDIA_ACK, PacketType.MEDIA_NACK, PacketType.KEY_EXCHANGE, PacketType.SESSION_REKEY, PacketType.BEACON -> 2
+            PacketType.TEXT, PacketType.LOCATION, PacketType.INCIDENT_REPORT, PacketType.CHECK_IN, PacketType.VOICE_SIGNAL, PacketType.VIDEO_SIGNAL -> 3
+            PacketType.MEDIA_META -> 4
+            PacketType.MEDIA_CHUNK, PacketType.RESOURCE_SYNC, PacketType.FORM_SYNC, PacketType.MAP_SYNC -> 5
             else -> 4
         }
     }

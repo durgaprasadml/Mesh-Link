@@ -12,7 +12,7 @@ import android.bluetooth.BluetoothGattCharacteristic
  * Dependencies: BluetoothGattServer.
  */
 interface GattNotificationManager {
-    fun notifyCharacteristic(device: BluetoothDevice, char: BluetoothGattCharacteristic, value: ByteArray)
+    fun notifyCharacteristic(device: BluetoothDevice, char: BluetoothGattCharacteristic, value: ByteArray, priority: Int = 0)
     fun onNotificationSent(device: BluetoothDevice, status: Int)
     fun clear(address: String)
 }

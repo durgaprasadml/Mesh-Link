@@ -69,6 +69,7 @@ class BleGattManager @Inject constructor(
         data class ServicesDiscovered(val address: String) : GattEvent()
         data class Ready(val address: String) : GattEvent()
         data class QueueEmpty(val address: String) : GattEvent()
+        data class WriteFailed(val address: String, val status: Int) : GattEvent()
     }
 
     private val _gattEvents = MutableSharedFlow<GattEvent>(extraBufferCapacity = 100)
@@ -173,7 +174,11 @@ class BleGattManager @Inject constructor(
         try {
             val device = bluetoothManager.adapter.getRemoteDevice(address)
             @SuppressLint("MissingPermission") // Safe: checked via permissionChecker
-            val gatt = device.connectGatt(context, false, clientCallback)
+            val gatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                device.connectGatt(context, false, clientCallback, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, false, clientCallback)
+            }
             connectionManager.addActiveClient(address, gatt)
         } catch (e: SecurityException) {
             MeshLogger.e("BleGatt", "SecurityException connecting to $address", e)
@@ -196,44 +201,54 @@ class BleGattManager @Inject constructor(
         connectionManager.removeActiveClient(address)
     }
 
-    fun broadcastPacket(jsonPacket: String, excludeAddress: String? = null, includeAddress: String? = null, priority: Int = 0) {
+    fun broadcastPacket(jsonPacket: String, excludeAddress: String? = null, includeAddress: String? = null, priority: Int = 0): Boolean {
         val bytes = jsonPacket.toByteArray(Charsets.UTF_8)
 
-        val matchesClient = includeAddress != null && connectionManager.activeClients.containsKey(includeAddress)
-        val matchesServer = includeAddress != null && connectionManager.connectedServers.containsKey(includeAddress)
+        val matchesClient = includeAddress != null && connectionManager.activeClients.keys.any { it.equals(includeAddress, ignoreCase = true) }
+        val matchesServer = includeAddress != null && connectionManager.connectedServers.keys.any { it.equals(includeAddress, ignoreCase = true) }
         val shouldDirectRoute = matchesClient || matchesServer
+
+        var enqueuedCount = 0
 
         // Dispatch to Nodes we initiated connection to
         connectionManager.activeClients.forEach { (address, _) ->
             if (shouldDirectRoute) {
-                if (address.equals(includeAddress, ignoreCase = true)) enqueueClientWrite(address, bytes, priority)
+                if (address.equals(includeAddress, ignoreCase = true)) {
+                    enqueueClientWrite(address, bytes, priority)
+                    enqueuedCount++
+                }
             } else if (excludeAddress == null || !address.equals(excludeAddress, ignoreCase = true)) {
                 enqueueClientWrite(address, bytes, priority)
+                enqueuedCount++
             }
         }
         
         // Dispatch to Nodes that connected to us
-        applicationScope.launch {
-            val service = gattServer?.getService(BleConstants.MESH_SERVICE_UUID)
-            val char = service?.getCharacteristic(BleConstants.MSG_CHAR_UUID)
-            
-            if (char != null) {
-                connectionManager.connectedServers.forEach { (address, device) ->
-                    if (shouldDirectRoute) {
-                        if (address.equals(includeAddress, ignoreCase = true)) sendFragmentedNotification(device, char, bytes)
-                    } else if (excludeAddress == null || !address.equals(excludeAddress, ignoreCase = true)) {
-                        sendFragmentedNotification(device, char, bytes)
+        val service = gattServer?.getService(BleConstants.MESH_SERVICE_UUID)
+        val char = service?.getCharacteristic(BleConstants.MSG_CHAR_UUID)
+        
+        if (char != null) {
+            connectionManager.connectedServers.forEach { (address, device) ->
+                if (shouldDirectRoute) {
+                    if (address.equals(includeAddress, ignoreCase = true)) {
+                        sendFragmentedNotification(device, char, bytes, priority)
+                        enqueuedCount++
                     }
+                } else if (excludeAddress == null || !address.equals(excludeAddress, ignoreCase = true)) {
+                    sendFragmentedNotification(device, char, bytes, priority)
+                    enqueuedCount++
                 }
             }
         }
+
+        return enqueuedCount > 0
     }
 
-    private fun sendFragmentedNotification(device: BluetoothDevice, char: BluetoothGattCharacteristic, data: ByteArray) {
+    private fun sendFragmentedNotification(device: BluetoothDevice, char: BluetoothGattCharacteristic, data: ByteArray, priority: Int = 0) {
         applicationScope.launch {
             val mtu = mtuManager.getMtu(device.address)
             fragmenter.fragment(data, mtu) { fragment ->
-                notificationManager.notifyCharacteristic(device, char, fragment)
+                notificationManager.notifyCharacteristic(device, char, fragment, priority)
                 BufferPool.returnBuffer(fragment)
             }
         }
@@ -269,12 +284,12 @@ class BleGattManager @Inject constructor(
                 val readyAppMessage = appMessageQueue.dequeueReady(address)
                 if (readyAppMessage != null) {
                     val mtu = mtuManager.getMtu(readyAppMessage.address)
-                    MeshLogger.d("BleGatt") { "Fragmenting message of size ${readyAppMessage.payload.size} for ${readyAppMessage.address} with MTU $mtu" }
+                    MeshLogger.d("BleGatt") { "Fragmenting message of size ${readyAppMessage.payload.size} for ${readyAppMessage.address} with MTU $mtu priority=${readyAppMessage.priority}" }
                     fragmenter.fragment(readyAppMessage.payload, mtu) { fragment ->
                         val queuedPacket = BufferPool.borrowBuffer(fragment.size)
                         System.arraycopy(fragment, 0, queuedPacket, 0, fragment.size)
                         BufferPool.returnBuffer(fragment)
-                        writeQueue.enqueue(PendingClientWrite(readyAppMessage.address, queuedPacket))
+                        writeQueue.enqueue(PendingClientWrite(readyAppMessage.address, queuedPacket, priority = readyAppMessage.priority))
                     }
                 }
             }
@@ -427,6 +442,10 @@ class BleGattManager @Inject constructor(
                     val ignoredResponse = gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                 }
             }
+            if (descriptor.uuid == UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) {
+                connectionManager.updateDeviceState(device.address, BleConnectionState.READY)
+                _gattEvents.tryEmit(GattEvent.Ready(device.address))
+            }
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
@@ -562,7 +581,16 @@ class BleGattManager @Inject constructor(
                 applicationScope.launch {
                     mutex.withLock {
                         val removed = writeQueue.removeActive(gatt.device.address)
-                        if (removed != null) {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            MeshLogger.w("BleGatt", "Write callback returned error status $status for ${gatt.device.address}")
+                            _gattEvents.tryEmit(GattEvent.WriteFailed(gatt.device.address, status))
+                            if (removed != null) {
+                                val backoff = writeQueue.requeueWithBackoff(removed)
+                                if (backoff < 0) {
+                                    BufferPool.returnBuffer(removed.bytes)
+                                }
+                            }
+                        } else if (removed != null) {
                             BufferPool.returnBuffer(removed.bytes)
                         } else {
                             MeshLogger.e("BleGatt", "No active write found for ${gatt.device.address} on write callback!")

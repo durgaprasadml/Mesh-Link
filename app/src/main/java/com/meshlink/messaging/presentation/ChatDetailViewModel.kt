@@ -26,6 +26,15 @@ enum class ConnectionState {
     DIRECT, RELAY, OFFLINE
 }
 
+enum class LocationActionState {
+    IDLE,
+    FETCHING_LOCATION,
+    VALIDATING_LOCATION,
+    SENDING_LOCATION,
+    SENT,
+    FAILED
+}
+
 @androidx.compose.runtime.Immutable
 data class ChatDetailUiState(
     val messages: List<Message> = emptyList(),
@@ -38,7 +47,10 @@ data class ChatDetailUiState(
     val playbackProgress: Float = 0f,
     val selectedMessageIds: Set<String> = emptySet(),
     val isSelectionMode: Boolean = false,
-    val peerProfilePhotoPath: String? = null
+    val peerProfilePhotoPath: String? = null,
+    val isPeerVerified: Boolean = false,
+    val locationActionState: LocationActionState = LocationActionState.IDLE,
+    val locationErrorMessage: String? = null
 )
 
 @HiltViewModel
@@ -55,7 +67,8 @@ class ChatDetailViewModel @Inject constructor(
     val voicePlayer: VoicePlayer,
     private val sendMessageUseCase: com.meshlink.domain.usecase.messaging.SendMessageUseCase,
     private val transferManager: com.meshlink.transfer.TransferManager,
-    private val wifiDirectManager: com.meshlink.wifi.manager.WifiDirectManager? = null
+    private val wifiDirectManager: com.meshlink.wifi.manager.WifiDirectManager? = null,
+    private val locationProvider: com.meshlink.data.location.LocationProvider? = null
 ) : ViewModel() {
 
     // URL-decode to recover original strings (colons, spaces, emojis, etc.)
@@ -127,6 +140,20 @@ class ChatDetailViewModel @Inject constructor(
         .map { it.isNotEmpty() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    val peerDisplayName: StateFlow<String> = if (address.isNotBlank()) {
+        combine(
+            userRepository.observeUserProfile(address),
+            userRepository.observeUserProfile(rawPeerIdOrAddress)
+        ) { p1, p2 ->
+            p1?.name?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, address) }
+                ?: p2?.name?.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, rawPeerIdOrAddress) }
+                ?: name.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, address) }
+                ?: "Mesh Peer"
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), name.takeIf { !com.meshlink.core.data.UserRepositoryImpl.isGenericOrInvalidName(it, address) } ?: "Mesh Peer")
+    } else {
+        MutableStateFlow(name)
+    }
+
     val peerProfilePhotoPath: StateFlow<String?> = if (address.isNotBlank()) {
         userRepository.observeUserProfile(address)
             .map { it?.profilePhotoPath }
@@ -135,6 +162,22 @@ class ChatDetailViewModel @Inject constructor(
         MutableStateFlow(null)
     }
 
+    val isPeerVerified: StateFlow<Boolean> = if (address.isNotBlank()) {
+        userRepository.observePeerVerification(address)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    } else {
+        MutableStateFlow(false)
+    }
+
+    // ────────── Location State Machine ──────────
+    private val _locationActionState = MutableStateFlow(LocationActionState.IDLE)
+    val locationActionState: StateFlow<LocationActionState> = _locationActionState.asStateFlow()
+
+    private val _locationErrorMessage = MutableStateFlow<String?>(null)
+    val locationErrorMessage: StateFlow<String?> = _locationErrorMessage.asStateFlow()
+
+    private val isLocationOperationInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+
     val uiState: StateFlow<ChatDetailUiState> = combine(
         combine(messages, connectionStatus, transferProgress) { msgs, conn, transfer ->
             Triple(msgs, conn, transfer)
@@ -142,10 +185,13 @@ class ChatDetailViewModel @Inject constructor(
         combine(isRecording, recordingElapsedMs, currentlyPlaying, currentlyPreparing, playbackProgress) { args ->
             args // 5-element Array<Any?>
         },
-        combine(_selectedMessageIds, peerProfilePhotoPath) { selectedIds, photoPath ->
-            Pair(selectedIds, photoPath)
+        combine(_selectedMessageIds, peerProfilePhotoPath, isPeerVerified) { selectedIds, photoPath, verified ->
+            Triple(selectedIds, photoPath, verified)
+        },
+        combine(_locationActionState, _locationErrorMessage) { state, error ->
+            Pair(state, error)
         }
-    ) { (msgs, conn, transfer), mediaState, (selectedIds, photoPath) ->
+    ) { (msgs, conn, transfer), mediaState, (selectedIds, photoPath, verified), (locState, locErr) ->
         ChatDetailUiState(
             messages = msgs,
             connectionStatus = conn,
@@ -157,7 +203,10 @@ class ChatDetailViewModel @Inject constructor(
             playbackProgress = mediaState[4] as Float,
             selectedMessageIds = selectedIds,
             isSelectionMode = selectedIds.isNotEmpty(),
-            peerProfilePhotoPath = photoPath
+            peerProfilePhotoPath = photoPath,
+            isPeerVerified = verified,
+            locationActionState = locState,
+            locationErrorMessage = locErr
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatDetailUiState())
 
@@ -309,8 +358,73 @@ class ChatDetailViewModel @Inject constructor(
 
     fun sendLocation() {
         if (address.isBlank()) return
+
+        // Atomic check to prevent concurrent or repeated location operations
+        if (!isLocationOperationInProgress.compareAndSet(false, true)) {
+            MeshLogger.w("ChatDetailVM", "Location operation already in progress; ignoring duplicate request")
+            return
+        }
+
+        val operationId = java.util.UUID.randomUUID().toString()
+        val target = rawPeerIdOrAddress.ifBlank { address }
+        val chatName = name
+
         viewModelScope.launch {
-            meshRepository.sendLocation(rawPeerIdOrAddress.ifBlank { address }, name)
+            try {
+                _locationErrorMessage.value = null
+                _locationActionState.value = LocationActionState.FETCHING_LOCATION
+
+                val location = if (locationProvider != null) {
+                    locationProvider.getCurrentLocation()
+                } else {
+                    // Fallback path when locationProvider is omitted (e.g., in unit tests)
+                    _locationActionState.value = LocationActionState.SENDING_LOCATION
+                    meshRepository.sendLocation(target, chatName)
+                    _locationActionState.value = LocationActionState.SENT
+                    kotlinx.coroutines.delay(1000)
+                    _locationActionState.value = LocationActionState.IDLE
+                    return@launch
+                }
+
+                if (location == null) {
+                    _locationErrorMessage.value = "Unable to acquire location fix. Please ensure location is enabled."
+                    _locationActionState.value = LocationActionState.FAILED
+                    kotlinx.coroutines.delay(2500)
+                    _locationActionState.value = LocationActionState.IDLE
+                    return@launch
+                }
+
+                _locationActionState.value = LocationActionState.VALIDATING_LOCATION
+                if (!com.meshlink.data.location.LocationProvider.isValidCoordinates(location.latitude, location.longitude)) {
+                    _locationErrorMessage.value = "Acquired coordinates are invalid."
+                    _locationActionState.value = LocationActionState.FAILED
+                    kotlinx.coroutines.delay(2500)
+                    _locationActionState.value = LocationActionState.IDLE
+                    return@launch
+                }
+
+                _locationActionState.value = LocationActionState.SENDING_LOCATION
+                val result = meshRepository.dispatchLocation(target, chatName, location, operationId)
+                if (result is com.meshlink.domain.model.MeshResult.Error) {
+                    _locationErrorMessage.value = "Failed to dispatch location: ${result.error.message}"
+                    _locationActionState.value = LocationActionState.FAILED
+                    kotlinx.coroutines.delay(2500)
+                    _locationActionState.value = LocationActionState.IDLE
+                    return@launch
+                }
+
+                _locationActionState.value = LocationActionState.SENT
+                kotlinx.coroutines.delay(1200)
+                _locationActionState.value = LocationActionState.IDLE
+            } catch (e: Exception) {
+                MeshLogger.e("ChatDetailVM", "Error during location dispatch", e)
+                _locationErrorMessage.value = e.message ?: "Failed to share location"
+                _locationActionState.value = LocationActionState.FAILED
+                kotlinx.coroutines.delay(2500)
+                _locationActionState.value = LocationActionState.IDLE
+            } finally {
+                isLocationOperationInProgress.set(false)
+            }
         }
     }
 
